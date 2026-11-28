@@ -409,4 +409,30 @@ def create_sticker_set(
         payload = json.loads(resp.read().decode("utf-8"))
     if not payload.get("ok"):
         raise RuntimeError(f"createNewStickerSet failed: {payload}")
+
+    # Telegram accepts up to 50 initial stickers. Add the remainder one by one;
+    # a pack collection in the bot is intentionally capped at 100 items.
+    for path in sticker_paths[50:100]:
+        fmt = "video" if path.suffix.lower() == ".webm" else "static"
+        sticker_spec = {
+            "sticker": "attach://sticker",
+            "format": fmt,
+            "emoji_list": [emoji],
+        }
+        content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        with path.open("rb") as source:
+            response = requests.post(
+                _method_url(token, "addStickerToSet"),
+                data={
+                    "user_id": str(user_id),
+                    "name": name,
+                    "sticker": json.dumps(sticker_spec, ensure_ascii=False),
+                },
+                files={"sticker": (path.name, source, content_type)},
+                timeout=(30, 120),
+            )
+        response.raise_for_status()
+        add_payload = response.json()
+        if not add_payload.get("ok"):
+            raise RuntimeError(f"addStickerToSet failed: {add_payload}")
     return f"https://t.me/addstickers/{name}"

@@ -119,6 +119,29 @@ def connect(path: Path = DEFAULT_DATABASE) -> Iterator[sqlite3.Connection]:
                 created_at text not null,
                 primary key(chat_id, sender_id)
             );
+            create table if not exists media_pack_batches (
+                id integer primary key autoincrement,
+                chat_id integer not null,
+                sender_id integer not null,
+                thread_id integer,
+                title text not null,
+                pack_kind text not null default 'sticker',
+                status text not null default 'collecting',
+                created_at text not null,
+                updated_at text not null
+            );
+            create table if not exists media_pack_items (
+                id integer primary key autoincrement,
+                batch_id integer not null references media_pack_batches(id) on delete cascade,
+                ordinal integer not null,
+                source_message_id integer not null,
+                file_id text not null,
+                media_kind text not null,
+                duration real not null default 0,
+                selected_range text,
+                unique(batch_id, source_message_id),
+                unique(batch_id, ordinal)
+            );
             """
         )
         _ensure_column(database, "tasks", "photo_file_id", "text")
@@ -288,6 +311,144 @@ def clear_pending_media_action(
         database.execute(
             "delete from pending_media_actions where chat_id=? and sender_id=?",
             (chat_id, sender_id),
+        )
+
+
+def create_media_pack_batch(
+    *,
+    chat_id: int,
+    sender_id: int,
+    thread_id: int | None,
+    title: str,
+    pack_kind: str,
+    path: Path = DEFAULT_DATABASE,
+) -> int:
+    """Start a new <=100 item sticker/custom-emoji pack collection."""
+    with connect(path) as database:
+        database.execute(
+            """
+            update media_pack_batches set status='cancelled', updated_at=?
+            where chat_id=? and sender_id=? and status in ('collecting','awaiting_ranges','queued')
+            """,
+            (now_iso(), chat_id, sender_id),
+        )
+        cursor = database.execute(
+            """
+            insert into media_pack_batches(
+                chat_id, sender_id, thread_id, title, pack_kind, status, created_at, updated_at
+            ) values (?, ?, ?, ?, ?, 'collecting', ?, ?)
+            """,
+            (chat_id, sender_id, thread_id, title[:64], pack_kind, now_iso(), now_iso()),
+        )
+        return int(cursor.lastrowid)
+
+
+def get_active_media_pack_batch(
+    chat_id: int,
+    sender_id: int,
+    *,
+    path: Path = DEFAULT_DATABASE,
+) -> dict[str, Any] | None:
+    cutoff = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
+    with connect(path) as database:
+        database.execute(
+            """
+            update media_pack_batches set status='expired', updated_at=?
+            where status in ('collecting','awaiting_ranges') and updated_at < ?
+            """,
+            (now_iso(), cutoff),
+        )
+        row = database.execute(
+            """
+            select * from media_pack_batches
+            where chat_id=? and sender_id=? and status in ('collecting','awaiting_ranges')
+            order by id desc limit 1
+            """,
+            (chat_id, sender_id),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def add_media_pack_item(
+    *,
+    batch_id: int,
+    source_message_id: int,
+    file_id: str,
+    media_kind: str,
+    duration: float,
+    path: Path = DEFAULT_DATABASE,
+) -> tuple[bool, int]:
+    """Append a unique item and return ``(added, ordinal)``; hard cap is 100."""
+    with connect(path) as database:
+        existing = database.execute(
+            "select ordinal from media_pack_items where batch_id=? and source_message_id=?",
+            (batch_id, source_message_id),
+        ).fetchone()
+        if existing:
+            return False, int(existing["ordinal"])
+        count = int(
+            database.execute(
+                "select count(*) n from media_pack_items where batch_id=?", (batch_id,)
+            ).fetchone()["n"]
+        )
+        if count >= 100:
+            return False, 101
+        ordinal = count + 1
+        database.execute(
+            """
+            insert into media_pack_items(
+                batch_id, ordinal, source_message_id, file_id, media_kind, duration
+            ) values (?, ?, ?, ?, ?, ?)
+            """,
+            (batch_id, ordinal, source_message_id, file_id, media_kind, duration),
+        )
+        database.execute(
+            "update media_pack_batches set status='collecting', updated_at=? where id=?",
+            (now_iso(), batch_id),
+        )
+        return True, ordinal
+
+
+def get_media_pack_batch(batch_id: int, *, path: Path = DEFAULT_DATABASE) -> dict[str, Any] | None:
+    with connect(path) as database:
+        batch = database.execute(
+            "select * from media_pack_batches where id=?", (batch_id,)
+        ).fetchone()
+        if batch is None:
+            return None
+        items = database.execute(
+            "select * from media_pack_items where batch_id=? order by ordinal", (batch_id,)
+        ).fetchall()
+    result = dict(batch)
+    result["items"] = [dict(item) for item in items]
+    return result
+
+
+def set_media_pack_ranges(
+    batch_id: int,
+    ranges_by_item_id: dict[int, str],
+    *,
+    path: Path = DEFAULT_DATABASE,
+) -> None:
+    with connect(path) as database:
+        for item_id, selected_range in ranges_by_item_id.items():
+            database.execute(
+                "update media_pack_items set selected_range=? where id=? and batch_id=?",
+                (selected_range, item_id, batch_id),
+            )
+        database.execute(
+            "update media_pack_batches set status='queued', updated_at=? where id=?",
+            (now_iso(), batch_id),
+        )
+
+
+def set_media_pack_status(
+    batch_id: int, status: str, *, path: Path = DEFAULT_DATABASE
+) -> None:
+    with connect(path) as database:
+        database.execute(
+            "update media_pack_batches set status=?, updated_at=? where id=?",
+            (status, now_iso(), batch_id),
         )
 
 
@@ -818,6 +979,11 @@ def main() -> None:
     commands.add_parser("contexts")
     commands.add_parser("state")
     commands.add_parser("recover-processing")
+    get_pack = commands.add_parser("get-media-pack")
+    get_pack.add_argument("--id", type=int, required=True)
+    pack_status = commands.add_parser("set-media-pack-status")
+    pack_status.add_argument("--id", type=int, required=True)
+    pack_status.add_argument("--status", required=True)
 
     complete = commands.add_parser("complete")
     complete.add_argument("--id", type=int, required=False)
@@ -880,6 +1046,23 @@ def main() -> None:
         elif args.command == "recover-processing":
             ids = recover_processing_tasks(database)
             print(json.dumps({"status": "recovered", "ids": ids}))
+        elif args.command == "get-media-pack":
+            batch = database.execute(
+                "select * from media_pack_batches where id=?", (args.id,)
+            ).fetchone()
+            items = database.execute(
+                "select * from media_pack_items where batch_id=? order by ordinal", (args.id,)
+            ).fetchall()
+            payload = dict(batch) if batch else None
+            if payload is not None:
+                payload["items"] = [dict(item) for item in items]
+            print(json.dumps(payload, ensure_ascii=False))
+        elif args.command == "set-media-pack-status":
+            database.execute(
+                "update media_pack_batches set status=?, updated_at=? where id=?",
+                (args.status, now_iso(), args.id),
+            )
+            print(json.dumps({"status": args.status, "id": args.id}))
         elif args.command == "complete":
             response = base64.b64decode(args.response_base64).decode()
             reason = (

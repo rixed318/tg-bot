@@ -32,14 +32,20 @@ from aiogram.types import (
 try:
     from tg_bot.queue_db import (
         enqueue,
+        add_media_pack_item,
         clear_pending_media_action,
+        create_media_pack_batch,
         get_bot_settings,
         get_pending_media_action,
+        get_active_media_pack_batch,
+        get_media_pack_batch,
         get_group,
         is_muted,
         remember_message,
         remember_participant,
         save_pending_media_action,
+        set_media_pack_ranges,
+        set_media_pack_status,
         set_bot_setting,
         set_group,
         set_muted,
@@ -47,14 +53,20 @@ try:
 except ImportError:
     from joke_bot_queue import (
         enqueue,
+        add_media_pack_item,
         clear_pending_media_action,
+        create_media_pack_batch,
         get_bot_settings,
         get_pending_media_action,
+        get_active_media_pack_batch,
+        get_media_pack_batch,
         get_group,
         is_muted,
         remember_message,
         remember_participant,
         save_pending_media_action,
+        set_media_pack_ranges,
+        set_media_pack_status,
         set_bot_setting,
         set_group,
         set_muted,
@@ -278,6 +290,95 @@ async def main() -> None:
         ]
     )
     router = Router(name="joke-gemini-bot")
+    pack_finalize_tasks: dict[tuple[int, int], asyncio.Task[None]] = {}
+
+    try:
+        from tg_bot.media_pack_flow import (
+            assign_ranges_from_reply,
+            format_range_request,
+            is_pack_request,
+            long_video_items,
+            pack_kind_from_text,
+            pack_title_from_text,
+        )
+    except ImportError:  # standalone VPS deployment
+        from joke_bot_media_pack_flow import (
+            assign_ranges_from_reply,
+            format_range_request,
+            is_pack_request,
+            long_video_items,
+            pack_kind_from_text,
+            pack_title_from_text,
+        )
+
+    async def _queue_finished_media_pack(
+        batch: dict[str, Any], *, message_id: int, sender_name: str
+    ) -> None:
+        set_media_pack_status(int(batch["id"]), "queued")
+        enqueue(
+            chat_id=int(batch["chat_id"]),
+            thread_id=batch.get("thread_id"),
+            message_id=message_id,
+            reply_to_message_id=message_id,
+            sender_id=int(batch["sender_id"]),
+            sender_name=sender_name,
+            text=f"__MEDIA_PACK__:{batch['id']}",
+            reply_context="Создание собранного медиапака",
+            photo_file_id=None,
+            reply_to_is_bot=True,
+            is_mention=True,
+        )
+
+    async def _finalize_media_pack(
+        batch_id: int,
+        *,
+        anchor_message_id: int,
+        sender_name: str,
+        delay: float = 4.0,
+    ) -> None:
+        if delay:
+            await asyncio.sleep(delay)
+        batch = get_media_pack_batch(batch_id)
+        if not batch or batch.get("status") not in ("collecting", "awaiting_ranges"):
+            return
+        items = list(batch.get("items") or [])
+        if not items:
+            await bot.send_message(
+                int(batch["chat_id"]),
+                "Пришли до 100 фотографий или видео для пака. Можно несколькими альбомами.",
+                reply_to_message_id=anchor_message_id,
+                message_thread_id=batch.get("thread_id"),
+            )
+            return
+        long_items = long_video_items(items)
+        if long_items:
+            set_media_pack_status(batch_id, "awaiting_ranges")
+            await bot.send_message(
+                int(batch["chat_id"]),
+                format_range_request(items),
+                parse_mode="HTML",
+                reply_to_message_id=anchor_message_id,
+                message_thread_id=batch.get("thread_id"),
+            )
+            return
+        await _queue_finished_media_pack(
+            batch, message_id=anchor_message_id, sender_name=sender_name
+        )
+
+    def _schedule_media_pack_finalize(batch_id: int, message: Message) -> None:
+        assert message.from_user is not None
+        key = (message.chat.id, message.from_user.id)
+        previous = pack_finalize_tasks.pop(key, None)
+        if previous and not previous.done():
+            previous.cancel()
+        task = asyncio.create_task(
+            _finalize_media_pack(
+                batch_id,
+                anchor_message_id=message.message_id,
+                sender_name=message.from_user.full_name,
+            )
+        )
+        pack_finalize_tasks[key] = task
 
     @router.message(Command("commands"))
     async def commands_panel(message: Message) -> None:
@@ -964,6 +1065,92 @@ async def main() -> None:
         )
 
         if is_group and is_muted():
+            return
+
+        # Collect complete sticker/custom-emoji packs (up to 100 media items)
+        # before asking once for every >3 second video's individual range.
+        pack_requested = is_pack_request(visible_text)
+        active_pack = get_active_media_pack_batch(message.chat.id, message.from_user.id)
+        if pack_requested:
+            pack_kind = pack_kind_from_text(visible_text)
+            pack_id = create_media_pack_batch(
+                chat_id=message.chat.id,
+                sender_id=message.from_user.id,
+                thread_id=message.message_thread_id,
+                title=pack_title_from_text(visible_text, pack_kind),
+                pack_kind=pack_kind,
+            )
+            active_pack = get_media_pack_batch(pack_id)
+
+        pack_media_kind: str | None = None
+        pack_duration = 0.0
+        if photo_file_id:
+            if message.photo or (
+                message.document and (message.document.mime_type or "").startswith("image/")
+            ):
+                pack_media_kind = "photo"
+            elif message.video or message.video_note:
+                pack_media_kind = "video"
+                pack_duration = float(
+                    (message.video.duration if message.video else 0)
+                    or (message.video_note.duration if message.video_note else 0)
+                    or 0
+                )
+
+        if active_pack and pack_media_kind and photo_file_id:
+            added, ordinal = add_media_pack_item(
+                batch_id=int(active_pack["id"]),
+                source_message_id=message.message_id,
+                file_id=photo_file_id,
+                media_kind=pack_media_kind,
+                duration=pack_duration,
+            )
+            if ordinal > 100:
+                await message.answer(
+                    "В одном паке максимум 100 файлов. Эти 100 уже сохранены — для остальных начни новый пак."
+                )
+                return
+            if added:
+                _schedule_media_pack_finalize(int(active_pack["id"]), message)
+            return
+
+        if pack_requested and active_pack:
+            await message.answer(
+                "Собираю пак. Пришли до 100 фото или видео — можно 10 альбомов по 10 файлов. "
+                "Когда перестанешь отправлять, я сама проверю длительности."
+            )
+            return
+
+        if active_pack and active_pack.get("status") == "awaiting_ranges" and visible_text:
+            batch = get_media_pack_batch(int(active_pack["id"]))
+            assert batch is not None
+            missing = long_video_items(list(batch.get("items") or []))
+            assignments, range_error = assign_ranges_from_reply(visible_text, missing)
+            if range_error:
+                await message.answer(range_error, reply_to_message_id=message.message_id)
+                return
+            assert assignments is not None
+            set_media_pack_ranges(int(batch["id"]), assignments)
+            updated = get_media_pack_batch(int(batch["id"]))
+            assert updated is not None
+            await _queue_finished_media_pack(
+                updated,
+                message_id=message.message_id,
+                sender_name=message.from_user.full_name,
+            )
+            return
+
+        if (
+            active_pack
+            and active_pack.get("status") == "collecting"
+            and visible_text.lower().strip() in {"готово", "всё", "все", "done"}
+        ):
+            await _finalize_media_pack(
+                int(active_pack["id"]),
+                anchor_message_id=message.message_id,
+                sender_name=message.from_user.full_name,
+                delay=0,
+            )
             return
 
         # Video stickers are capped at 3 seconds. Handle the selection as a

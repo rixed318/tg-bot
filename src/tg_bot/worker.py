@@ -101,6 +101,7 @@ VISUAL_CONTEXT_REQUEST = re.compile(
 VIDEO_STICKER_COMMAND = re.compile(
     r"^__VIDEO_STICKER__:(?P<kind>sticker|emoji):(?P<range>\d+(?:\.\d+)?-\d+(?:\.\d+)?)$"
 )
+MEDIA_PACK_COMMAND = re.compile(r"^__MEDIA_PACK__:(?P<batch_id>\d+)$")
 
 
 def encoded(value: str) -> str:
@@ -231,6 +232,111 @@ def _handle_video_sticker_command(
         "reply",
         "--reason-base64",
         encoded("детерминированное создание видео-стикера по выбранному диапазону"),
+        "--answered-up-to",
+        str(task["message_id"]),
+        "--primary-id",
+        str(task["id"]),
+    )
+    return True
+
+
+def _handle_media_pack_command(
+    token: str,
+    task: dict[str, Any],
+    work_dir: Path,
+    claimed_ids: list[str],
+) -> bool:
+    """Build a complete <=100-item pack from the durable VPS batch manifest."""
+    match = MEDIA_PACK_COMMAND.fullmatch(str(task.get("text") or "").strip())
+    if match is None:
+        return False
+    batch_id = int(match.group("batch_id"))
+    payload = json.loads(remote_queue("get-media-pack", "--id", str(batch_id)))
+    if not payload:
+        raise RuntimeError(f"Media pack batch {batch_id} does not exist")
+    items = list(payload.get("items") or [])
+    if not items:
+        raise RuntimeError(f"Media pack batch {batch_id} has no items")
+    if len(items) > 100:
+        raise RuntimeError(f"Media pack batch {batch_id} exceeds 100 items")
+
+    missing = [
+        item
+        for item in items
+        if item.get("media_kind") == "video"
+        and float(item.get("duration") or 0) > 3.0
+        and not item.get("selected_range")
+    ]
+    if missing:
+        raise RuntimeError(
+            "Missing ranges for long pack videos: "
+            + ", ".join(str(item.get("ordinal")) for item in missing)
+        )
+
+    send_chat_action(token, task, "upload_document")
+    created: list[Path] = []
+    is_emoji = payload.get("pack_kind") == "emoji"
+    for item in items:
+        ordinal = int(item["ordinal"])
+        source = download_telegram_file(
+            token,
+            str(item["file_id"]),
+            work_dir,
+            f"pack-{batch_id}-{ordinal:03d}",
+        )
+        is_video = item.get("media_kind") == "video"
+        output = work_dir / "outbox" / (
+            f"emoji_{ordinal:03d}.webm"
+            if is_video and is_emoji
+            else f"sticker_{ordinal:03d}.webm"
+            if is_video
+            else f"emoji_{ordinal:03d}.webp"
+            if is_emoji
+            else f"sticker_{ordinal:03d}.webp"
+        )
+        if is_video:
+            make_video_sticker_or_emoji_webm(
+                source,
+                output,
+                is_emoji=is_emoji,
+                time_range=item.get("selected_range"),
+            )
+        else:
+            make_clean_sticker_webp(
+                source,
+                output,
+                max_dim=100 if is_emoji else 512,
+                margin=6 if is_emoji else 20,
+            )
+        created.append(output)
+
+    pack_url = create_sticker_set(
+        token,
+        user_id=int(task["sender_id"]),
+        title=str(payload.get("title") or "Мой стикерпак"),
+        sticker_paths=created,
+        is_emoji=is_emoji,
+    )
+    label = "эмодзипак" if is_emoji else "стикерпак"
+    sent_id = send_rich_html(
+        token,
+        task,
+        f'📦 <a href="{pack_url}">Готовый {label}</a> — {len(created)} шт.',
+        reply_to_message_id=int(task.get("message_id") or 0),
+    )
+    record_bot_message(int(task["chat_id"]), sent_id, int(task["id"]))
+    remote_queue("set-media-pack-status", "--id", str(batch_id), "--status", "completed")
+    response = f"[media-pack id={batch_id} items={len(created)} url={pack_url}]"
+    remote_queue(
+        "complete",
+        "--ids",
+        ",".join(claimed_ids),
+        "--response-base64",
+        encoded(response),
+        "--flag",
+        "reply",
+        "--reason-base64",
+        encoded("детерминированное создание полного медиапака"),
         "--answered-up-to",
         str(task["message_id"]),
         "--primary-id",
@@ -862,6 +968,10 @@ def process_one(token: str) -> bool:
                 return True
 
             if _handle_video_sticker_command(token, task, work_dir, claimed_ids):
+                _schedule_drive_sync()
+                return True
+
+            if _handle_media_pack_command(token, task, work_dir, claimed_ids):
                 _schedule_drive_sync()
                 return True
 
