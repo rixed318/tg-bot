@@ -37,7 +37,7 @@ from tg_bot.config import (
 )
 from tg_bot.courier import (
     apply_sender_policy,
-    classify_courier_send_as_document,
+    classify_courier_send_options,
     configured_owner_id,
     delivery_note,
     job_directory,
@@ -1149,8 +1149,13 @@ def _execute_pending_image_search_job(
             reply_to_message_id=int(task["message_id"]),
             send_html_fn=send_rich_html,
             board_callback=lambda msg: STATUS_BOARD.update_job(token, chat_id, job_key, msg),
+            send_to_chat=pending.send_to_chat,
         )
-        summary = f"Отправил {len(photos)} фото."
+        summary = (
+            f"Отправил {len(photos)} фото."
+            if pending.send_to_chat
+            else f"Скачал {len(photos)} фото."
+        )
         if pending.also_make_sticker or pending.also_make_emoji:
             STATUS_BOARD.update_job(token, chat_id, job_key, "собираю стикер/эмодзи паки...", force=True)
             pack_urls = _build_packs_from_photos(
@@ -1228,7 +1233,7 @@ def _execute_courier_job(
     job = job_directory(CACHE_DIR, job_key)
     try:
         STATUS_BOARD.update_job(token, chat_id_key, job_key, "определяю формат...", force=True)
-        as_document = classify_courier_send_as_document(str(task.get("text") or ""))
+        as_document, custom_caption = classify_courier_send_options(str(task.get("text") or ""))
         STATUS_BOARD.update_job(token, chat_id_key, job_key, "скачиваю через VPS...", force=True)
         files = download_public_media(
             planned.url,
@@ -1287,7 +1292,11 @@ def _execute_courier_job(
             STATUS_BOARD.update_job(
                 token, chat_id_key, job_key, f"загружаю в Telegram ({index}/{len(parts)})...", force=True
             )
-            caption = "" if len(parts) == 1 else f"часть {index}/{len(parts)}"
+            if len(parts) == 1:
+                caption = custom_caption or ""
+            else:
+                base_cap = f"{custom_caption} · " if custom_caption else ""
+                caption = f"{base_cap}часть {index}/{len(parts)}"
             _deliver_courier_part(
                 token,
                 delivery,
@@ -1647,11 +1656,17 @@ def process_one(token: str) -> bool:
             pending_image_question_asked = False
             searched_photos: tuple[Path, ...] = ()
             if parsed.image_search_query:
+                send_photos_to_chat = not (parsed.make_sticker or parsed.make_emoji)
                 if parsed.image_search_count >= CONFIRM_THRESHOLD:
+                    q_text = (
+                        f"Реально? Найти и отправить {parsed.image_search_count} фото?"
+                        if send_photos_to_chat
+                        else f"Реально? Скачать {parsed.image_search_count} фото и собрать паки?"
+                    )
                     q_mid = send_rich_html(
                         token,
                         task,
-                        f"Реально? Найти и отправить {parsed.image_search_count} фото?",
+                        q_text,
                         int(task["message_id"]),
                     )
                     save_pending_image_search(
@@ -1666,6 +1681,7 @@ def process_one(token: str) -> bool:
                             also_make_sticker=parsed.make_sticker,
                             also_make_emoji=parsed.make_emoji,
                             pack_title=parsed.sticker_pack_title or parsed.emoji_pack_title,
+                            send_to_chat=send_photos_to_chat,
                         )
                     )
                     pending_image_question_asked = True
@@ -1680,6 +1696,7 @@ def process_one(token: str) -> bool:
                             work_dir=work_dir,
                             reply_to_message_id=int(task["message_id"]),
                             send_html_fn=send_rich_html,
+                            send_to_chat=send_photos_to_chat,
                         )
                     except Exception as exc:
                         LOGGER.warning("Image search failed for task %s: %s", task_id, exc)

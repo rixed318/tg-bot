@@ -384,19 +384,22 @@ def configured_owner_id() -> int:
     return int(raw) if raw.isdigit() else 0
 
 
-def classify_courier_send_as_document(text: str) -> bool:
-    """Ask the fast LLM if the user explicitly wants a file/document instead of video."""
+def classify_courier_send_options(text: str) -> tuple[bool, str | None]:
+    """Ask the fast LLM if the user asked for document mode and/or an exact custom caption."""
     if not text or not text.strip():
-        return False
+        return False, None
     try:
         from tg_bot.config import TRIGGER_MODEL
         from tg_bot.llm_client import run_llm_prompt
 
         prompt = (
-            "Пользователь просит скачать или отправить видео/файл. "
-            "Определи, просит ли он явно отправить именно ДОКУМЕНТОМ / ФАЙЛОМ / БЕЗ СЖАТИЯ "
-            "(а не обычным видео в плеере). По умолчанию всегда false (отправлять как видео). "
-            'Верни ТОЛЬКО JSON: {"as_document": true/false}.\n\n'
+            "Пользователь просит скачать или отправить видео/файл.\n"
+            "1. as_document: true только если пользователь явно просит отправить именно ДОКУМЕНТОМ / ФАЙЛОМ / БЕЗ СЖАТИЯ. "
+            "По умолчанию всегда false (видео).\n"
+            "2. caption: точный текст подписи к видео, ТОЛЬКО если пользователь явно просит добавить конкретный текст/подпись "
+            "к отправляемому видео (например: 'с текстом ...', 'напиши ему ...', 'подпиши ...'). "
+            "Если не просит — null.\n"
+            'Верни ТОЛЬКО JSON: {"as_document": false, "caption": null}.\n\n'
             f"Сообщение: {text[:600]}"
         )
         raw = run_llm_prompt(prompt, model=TRIGGER_MODEL, timeout_seconds=15, json_output=True)
@@ -404,11 +407,20 @@ def classify_courier_send_as_document(text: str) -> bool:
 
         match = re.search(r"\{.*\}", raw, re.DOTALL)
         if not match:
-            return False
+            return False, None
         data = json.loads(match.group(0))
-        return bool(data.get("as_document"))
+        as_doc = bool(data.get("as_document"))
+        raw_cap = data.get("caption")
+        caption = str(raw_cap).strip()[:1024] if raw_cap else None
+        return as_doc, (caption or None)
     except Exception:
-        return False
+        return False, None
+
+
+def classify_courier_send_as_document(text: str) -> bool:
+    """Backward-compatible wrapper returning only as_document."""
+    as_doc, _ = classify_courier_send_options(text)
+    return as_doc
 
 
 def job_directory(root: Path, task_id: str) -> Path:

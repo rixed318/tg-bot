@@ -39,6 +39,7 @@ class PendingImageSearch:
     also_make_sticker: bool = False
     also_make_emoji: bool = False
     pack_title: str | None = None
+    send_to_chat: bool = True
 
 
 def _pending_file(chat_id: int, sender_id: int) -> Path:
@@ -102,8 +103,9 @@ def run_image_search_delivery(
     reply_to_message_id: int | None,
     send_html_fn: Any,
     board_callback: Any = None,
+    send_to_chat: bool = True,
 ) -> tuple[Path, ...]:
-    """Download up to `count` images with a live progress bar and send in albums of 10."""
+    """Download up to `count` images with a live progress bar and optionally send in albums of 10."""
     chat_id = int(task["chat_id"])
     progress_msg_id: int | None = None
     last_edit = 0.0
@@ -140,19 +142,20 @@ def run_image_search_delivery(
         )
         if not photos:
             raise RuntimeError("Не нашёл подходящих картинок по этому запросу.")
-        total = len(photos)
-        _update_progress("📤 Отправляю альбомы", 0, total, force=True)
-        for start in range(0, total, 10):
-            batch = photos[start : start + 10]
-            send_photo_album(
-                token,
-                task,
-                batch,
-                reply_to_message_id if start == 0 else None,
-            )
-            _update_progress("📤 Отправлено фото", min(total, start + len(batch)), total, force=True)
-            if start + 10 < total:
-                time.sleep(0.6)
+        if send_to_chat:
+            total = len(photos)
+            _update_progress("📤 Отправляю альбомы", 0, total, force=True)
+            for start in range(0, total, 10):
+                batch = photos[start : start + 10]
+                send_photo_album(
+                    token,
+                    task,
+                    batch,
+                    reply_to_message_id if start == 0 else None,
+                )
+                _update_progress("📤 Отправлено фото", min(total, start + len(batch)), total, force=True)
+                if start + 10 < total:
+                    time.sleep(0.6)
         return photos
     finally:
         if progress_msg_id:
