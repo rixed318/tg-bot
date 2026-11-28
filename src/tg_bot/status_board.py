@@ -6,6 +6,8 @@ from dataclasses import dataclass
 import html as html_lib
 import json
 from pathlib import Path
+import subprocess
+import sys
 import threading
 import time
 from typing import Any
@@ -108,6 +110,33 @@ class StatusBoardManager:
             ):
                 if pin_message(token, chat_id, board.message_id):
                     board.is_pinned = True
+                    threading.Thread(
+                        target=self._delete_pin_service_async,
+                        args=(chat_id,),
+                        daemon=True,
+                    ).start()
+
+    @staticmethod
+    def _delete_pin_service_async(chat_id: int) -> None:
+        time.sleep(0.8)
+        userbot_py = Path.home() / ".local" / "share" / "rixed-joke-userbot" / "venv" / "bin" / "python"
+        transport = Path(__file__).resolve().with_name("premium_transport.py")
+        py_bin = str(userbot_py) if userbot_py.is_file() else sys.executable
+        try:
+            subprocess.run(
+                [
+                    py_bin,
+                    str(transport),
+                    "--chat-id",
+                    str(chat_id),
+                    "--require-user",
+                    "--delete-pin-service",
+                ],
+                capture_output=True,
+                timeout=15,
+            )
+        except Exception:
+            pass
 
     def update_job(
         self,

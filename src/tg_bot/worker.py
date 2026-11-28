@@ -1234,7 +1234,7 @@ def _execute_courier_job(
     try:
         STATUS_BOARD.update_job(token, chat_id_key, job_key, "определяю формат...", force=True)
         as_document, custom_caption = classify_courier_send_options(str(task.get("text") or ""))
-        STATUS_BOARD.update_job(token, chat_id_key, job_key, "скачиваю через VPS...", force=True)
+        STATUS_BOARD.update_job(token, chat_id_key, job_key, "скачиваю видео...", force=True)
         files = download_public_media(
             planned.url,
             job,

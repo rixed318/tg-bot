@@ -26,7 +26,7 @@ LOGGER = logging.getLogger(__name__)
 
 # Strict word-boundary bot name triggers (avoid substring false-positives like "ситуации" or "работа").
 BOT_NAME_PATTERN = re.compile(
-    r"(?<![а-яёa-z0-9_])(?:тау(?:\s+бао)?|таубао|tau(?:\s+bao)?|ботяр[а-яё]*)(?![а-яёa-z0-9_])",
+    r"(?<![а-яёa-z0-9_])(?:тау(?:\s+бао)?|таубао|tau(?:\s+bao)?|ботяр[а-яё]*|ксюш[аеуи]?|ксюх[аеуи]?)(?![а-яёa-z0-9_])",
     re.IGNORECASE,
 )
 
