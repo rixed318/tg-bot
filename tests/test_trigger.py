@@ -217,3 +217,9 @@ def test_strip_meta_thoughts_removes_grok_progress_paragraphs() -> None:
         "Рус, лови меня в чёрном платье на крыше — фото и видео, как заказывал."
     )
     assert strip_meta_thoughts(raw) == "Рус, лови меня в чёрном платье на крыше — фото и видео, как заказывал."
+
+
+def test_is_explicit_call_matches_active_persona_dynamically() -> None:
+    assert is_explicit_call({"chat_id": -100, "persona": "karina", "text": "Карина, подскажи"})
+    assert is_explicit_call({"chat_id": -100, "persona": "anya", "text": "Анечка, привет"})
+    assert not is_explicit_call({"chat_id": -100, "persona": "anya", "text": "Карина, привет"})

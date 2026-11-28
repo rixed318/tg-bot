@@ -26,9 +26,48 @@ LOGGER = logging.getLogger(__name__)
 
 # Strict word-boundary bot name triggers (avoid substring false-positives like "ситуации" or "работа").
 BOT_NAME_PATTERN = re.compile(
-    r"(?<![а-яёa-z0-9_])(?:тау(?:\s+бао)?|таубао|tau(?:\s+bao)?|ботяр[а-яё]*|ксюш[аеуи]?|ксюх[аеуи]?)(?![а-яёa-z0-9_])",
+    r"(?<![а-яёa-z0-9_])(?:тау(?:\s+бао)?|таубао|tau(?:\s+bao)?|ботяр[а-яё]*)(?![а-яёa-z0-9_])",
     re.IGNORECASE,
 )
+
+_GENERIC_LABEL_WORDS = {"базовый", "бывшая", "bot", "default"}
+
+
+def _active_persona_pattern(persona_key: str | None) -> re.Pattern[str] | None:
+    key = (persona_key or "").strip().lower()
+    if not key or key == "default":
+        return None
+    terms: list[str] = []
+    try:
+        from tg_bot.config import VOICE_PROFILES_FILE
+        from tg_bot.personas import PERSONAS
+
+        meta = PERSONAS.get(key) or {}
+        raw_sources: list[str] = [str(meta.get("label") or "")]
+        if VOICE_PROFILES_FILE.is_file():
+            profiles = json.loads(VOICE_PROFILES_FILE.read_text(encoding="utf-8")).get("profiles") or {}
+            prof = profiles.get(key) or {}
+            raw_sources.append(str(prof.get("label") or ""))
+            raw_sources.extend(str(a) for a in (prof.get("aliases") or []))
+    except Exception:
+        raw_sources = []
+
+    seen: set[str] = set()
+    for src in raw_sources:
+        for word in re.findall(r"[а-яёa-z]{3,}", src.lower()):
+            if word in _GENERIC_LABEL_WORDS or word in seen:
+                continue
+            seen.add(word)
+            if re.fullmatch(r"[а-яё]+", word) and len(word) >= 4 and word[-1] in "аяоеиуы":
+                terms.append(re.escape(word[:-1]) + r"[а-яё]{0,2}")
+            else:
+                terms.append(re.escape(word))
+    if not terms:
+        return None
+    return re.compile(
+        rf"(?<![а-яёa-z0-9_])(?:{'|'.join(terms)})(?![а-яёa-z0-9_])",
+        re.IGNORECASE,
+    )
 
 
 @dataclass(frozen=True)
@@ -65,6 +104,10 @@ def is_explicit_call(task: dict[str, Any], bot_username: str | None = None) -> b
         return True
 
     if BOT_NAME_PATTERN.search(combined):
+        return True
+
+    persona_pat = _active_persona_pattern(str(task.get("persona") or ""))
+    if persona_pat is not None and persona_pat.search(combined):
         return True
 
     return False
