@@ -360,9 +360,9 @@ def validate_download_url(url: str) -> None:
 
 
 @contextmanager
-def _vps_socks_proxy(*, enabled: bool = True) -> Iterator[str | None]:
-    """Open an ephemeral SSH SOCKS5 tunnel to the VPS so downloads use VPS bandwidth."""
-    if not enabled or not YTDLP_VIA_VPS or not REMOTE_SSH_HOST:
+def _vps_socks_proxy(*, enabled: bool = True, force: bool = False) -> Iterator[str | None]:
+    """Open an ephemeral SSH SOCKS5 tunnel to the VPS."""
+    if not enabled or (not force and not YTDLP_VIA_VPS) or not REMOTE_SSH_HOST:
         yield None
         return
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -554,11 +554,27 @@ def search_and_download_images(
     seen: set[str] = set()
     page_size = 35
     empty_pages = 0
-    max_pages = max(3, min(50, (clamped // 15) + 4))
-    with _vps_socks_proxy() as proxy_url:
+    max_pages = max(5, min(60, (clamped // 10) + 6))
+    with _vps_socks_proxy(force=True) as proxy_url:
         curl_base = ["curl", "-fsSL", "--max-time", "15", "-A", ua]
         if proxy_url:
             curl_base.extend(["--proxy", proxy_url])
+
+        def _fetch_image(candidate: str) -> tuple[str, bytes] | None:
+            dl = subprocess.run(
+                [*curl_base, "--max-filesize", str(MAX_PHOTO_BYTES), candidate],
+                capture_output=True,
+                timeout=20,
+            )
+            if dl.returncode != 0 or len(dl.stdout) < 1024 or len(dl.stdout) > MAX_PHOTO_BYTES:
+                return None
+            suffix = _detect_image_suffix(dl.stdout)
+            if not suffix:
+                return None
+            return suffix, dl.stdout
+
+        from concurrent.futures import ThreadPoolExecutor
+
         for page in range(max_pages):
             if len(saved) >= clamped:
                 break
@@ -578,40 +594,35 @@ def search_and_download_images(
                     raise RuntimeError("Не удалось выполнить поиск картинок")
                 break
             raw_urls = re.findall(r"murl&quot;:&quot;(https?://[^&]+?)&quot;", html_proc.stdout)
-            new_on_page = 0
+            candidates: list[str] = []
             for raw in raw_urls:
-                if len(saved) >= clamped:
-                    break
                 candidate = html_lib.unescape(raw).strip()
                 if candidate in seen:
                     continue
                 seen.add(candidate)
-                new_on_page += 1
                 try:
                     validate_download_url(candidate)
                 except Exception:
                     continue
-                dl = subprocess.run(
-                    [*curl_base, "--max-filesize", str(MAX_PHOTO_BYTES), candidate],
-                    capture_output=True,
-                    timeout=20,
-                )
-                if dl.returncode != 0 or len(dl.stdout) < 1024 or len(dl.stdout) > MAX_PHOTO_BYTES:
-                    continue
-                suffix = _detect_image_suffix(dl.stdout)
-                if not suffix:
-                    continue
-                out_path = outbox / f"search_{len(saved) + 1:04d}{suffix}"
-                out_path.write_bytes(dl.stdout)
-                saved.append(out_path)
-                if progress_callback is not None:
-                    progress_callback(len(saved), clamped)
-            if new_on_page == 0:
+                candidates.append(candidate)
+            if not candidates:
                 empty_pages += 1
                 if empty_pages >= 2:
                     break
-            else:
-                empty_pages = 0
+                continue
+            empty_pages = 0
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                for fetched in pool.map(_fetch_image, candidates):
+                    if len(saved) >= clamped:
+                        break
+                    if fetched is None:
+                        continue
+                    suffix, payload = fetched
+                    out_path = outbox / f"search_{len(saved) + 1:04d}{suffix}"
+                    out_path.write_bytes(payload)
+                    saved.append(out_path)
+                    if progress_callback is not None:
+                        progress_callback(len(saved), clamped)
     return tuple(saved)
 
 

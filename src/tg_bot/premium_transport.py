@@ -133,12 +133,7 @@ def main() -> None:
         limit = 4 * 1024**3 if me.premium else 2 * 1024**3
         if path.stat().st_size > limit:
             raise SystemExit("Authorized account does not have the required Premium limit")
-        if args.caption:
-            caption = args.caption[:1024]
-        elif args.video_note or args.voice:
-            caption = ""
-        else:
-            caption = path.name[:1024]
+        caption = args.caption[:1024] if args.caption else ""
         message = client.send_file(
             chat,
             file=str(path),

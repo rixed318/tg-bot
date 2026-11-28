@@ -1050,7 +1050,7 @@ def _deliver_courier_part(
     _send_via_transport(
         task,
         path,
-        caption=caption or path.name,
+        caption=caption or "",
         as_video=as_video and path.suffix.lower() in VIDEO_SUFFIXES,
         require_user=require_user,
         reply_to_message_id=reply_to_message_id,
@@ -1287,9 +1287,7 @@ def _execute_courier_job(
             STATUS_BOARD.update_job(
                 token, chat_id_key, job_key, f"загружаю в Telegram ({index}/{len(parts)})...", force=True
             )
-            caption = None if len(parts) == 1 and not owner_used else (
-                source.name if len(parts) == 1 else f"{source.name} · часть {index}/{len(parts)}"
-            )
+            caption = "" if len(parts) == 1 else f"часть {index}/{len(parts)}"
             _deliver_courier_part(
                 token,
                 delivery,
@@ -1521,13 +1519,14 @@ def process_one(token: str) -> bool:
 
             # 4. Generate ONE consolidated spoken reply covering the triggered messages
             send_chat_action(token, task, "record_voice")
-            progress = MediaProgressTracker(
+            STATUS_BOARD.start_job(
                 token,
                 task,
-                work_dir,
-                detect_media_intent(str(task.get("text") or "")),
+                str(task_id),
+                "Обработка запроса",
+                "думаю...",
+                send_rich_html,
             )
-            progress.start()
             try:
                 raw_reply = _ask_gemini_reply(
                     task,
@@ -1538,11 +1537,11 @@ def process_one(token: str) -> bool:
                     context_attachments=tuple(context_attachments),
                 )
             except Exception:
-                progress.stop()
+                STATUS_BOARD.finish_job(token, chat_id, str(task_id))
                 raise
 
             if raw_reply == "[[skip]]" and not decision.explicit:
-                progress.stop()
+                STATUS_BOARD.finish_job(token, chat_id, str(task_id))
                 remote_queue(
                     "complete",
                     "--ids",
@@ -1868,6 +1867,7 @@ def process_one(token: str) -> bool:
                     _schedule_drive_sync(force=True)
 
             if pending_image_question_asked:
+                STATUS_BOARD.finish_job(token, chat_id, str(task_id))
                 _finish_courier(
                     claimed_ids,
                     task,
@@ -1878,7 +1878,7 @@ def process_one(token: str) -> bool:
                 return True
 
             # 6. Deliver exclusively as a Telegram VOICE message (+ optional requested media attachments)
-            progress.set_stage("deliver")
+            STATUS_BOARD.update_job(token, chat_id, str(task_id), "отправляю ответ...", force=True)
             anchor_msg_id = (
                 max(decision.target_message_ids)
                 if decision.target_message_ids
@@ -1960,7 +1960,7 @@ def process_one(token: str) -> bool:
             if copied_group_message_id is not None:
                 archive_text += f"\n[copied-to-group:{copied_group_message_id}]"
 
-            progress.stop()
+            STATUS_BOARD.finish_job(token, chat_id, str(task_id))
             answered_watermark = max(
                 int(task["message_id"]),
                 max(decision.target_message_ids) if decision.target_message_ids else 0,
@@ -1984,8 +1984,8 @@ def process_one(token: str) -> bool:
             return True
 
     except Exception as error:
-        if "progress" in locals():
-            progress.stop()
+        if "chat_id" in locals() and "task_id" in locals():
+            STATUS_BOARD.finish_job(token, int(chat_id), str(task_id))
         LOGGER.exception("Task %s failed", task_id)
         remote_queue("retry", "--ids", ",".join(claimed_ids), "--error-base64", encoded(str(error)))
         return True
