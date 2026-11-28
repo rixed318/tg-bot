@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
 import logging
@@ -80,6 +81,7 @@ from tg_bot.singing_cover import (
     is_singing_cover_request,
     resolve_singing_reference,
 )
+from tg_bot.status_board import STATUS_BOARD
 from tg_bot.telegram_api import (
     copy_current_message_to_group,
     create_sticker_set,
@@ -116,6 +118,7 @@ from tg_bot.voice_tts import (
 )
 
 LOGGER = logging.getLogger("tg_bot.worker")
+_BG_EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix="tg-bg")
 IMAGE_REQUEST = re.compile(
     r"\b(изображени\w*|картин\w*|нарис\w*|мем\w*|иллюстрац\w*|фот\w*|стикер\w*|выреж\w*|монтаж\w*|рилс\w*|шортс\w*|эдит\w*)\b",
     re.IGNORECASE,
@@ -1125,6 +1128,56 @@ def _build_packs_from_photos(
     return urls
 
 
+def _execute_pending_image_search_job(
+    token: str,
+    task: dict[str, Any],
+    pending: PendingImageSearch,
+    work_dir: Path,
+    claimed_ids: list[str],
+) -> None:
+    chat_id = int(task["chat_id"])
+    job_key = str(task["id"])
+    try:
+        STATUS_BOARD.update_job(token, chat_id, job_key, "ищу и скачиваю фото...", force=True)
+        photos = run_image_search_delivery(
+            token,
+            task,
+            query=pending.query,
+            count=pending.count,
+            pinterest_only=pending.pinterest_only,
+            work_dir=work_dir,
+            reply_to_message_id=int(task["message_id"]),
+            send_html_fn=send_rich_html,
+        )
+        summary = f"Отправил {len(photos)} фото."
+        if pending.also_make_sticker or pending.also_make_emoji:
+            STATUS_BOARD.update_job(token, chat_id, job_key, "собираю стикер/эмодзи паки...", force=True)
+            pack_urls = _build_packs_from_photos(
+                token,
+                task,
+                photos,
+                work_dir,
+                make_sticker=pending.also_make_sticker,
+                make_emoji=pending.also_make_emoji,
+                title=pending.pack_title,
+            )
+            if pack_urls:
+                links_html = "\n".join(f'• <a href="{u}">{u}</a>' for u in pack_urls)
+                send_rich_html(
+                    token,
+                    task,
+                    f"✨ Собрала паки из скачанных фото:\n{links_html}",
+                    int(task["message_id"]),
+                )
+                summary = f"{summary} Паки: {', '.join(pack_urls)}"
+    except Exception as exc:
+        summary = f"Не получилось отправить фото: {exc}"
+        send_rich_html(token, task, summary, int(task["message_id"]))
+    finally:
+        STATUS_BOARD.finish_job(token, chat_id, job_key)
+    _finish_courier(claimed_ids, task, summary, "подтверждённая массовая отправка фото")
+
+
 def _handle_pending_image_search(
     token: str,
     task: dict[str, Any],
@@ -1147,67 +1200,35 @@ def _handle_pending_image_search(
         return False
     clear_pending_image_search(chat_id, sender_id)
     delete_message(token, chat_id, pending.question_message_id)
-    try:
-        photos = run_image_search_delivery(
-            token,
-            task,
-            query=pending.query,
-            count=pending.count,
-            pinterest_only=pending.pinterest_only,
-            work_dir=work_dir,
-            reply_to_message_id=int(task["message_id"]),
-            send_html_fn=send_rich_html,
-        )
-        summary = f"Отправил {len(photos)} фото."
-        if pending.also_make_sticker or pending.also_make_emoji:
-            pack_urls = _build_packs_from_photos(
-                token,
-                task,
-                photos,
-                work_dir,
-                make_sticker=pending.also_make_sticker,
-                make_emoji=pending.also_make_emoji,
-                title=pending.pack_title,
-            )
-            if pack_urls:
-                links_html = "\n".join(f'• <a href="{u}">{u}</a>' for u in pack_urls)
-                send_rich_html(
-                    token,
-                    task,
-                    f"✨ Собрала паки из скачанных фото:\n{links_html}",
-                    int(task["message_id"]),
-                )
-                summary = f"{summary} Паки: {', '.join(pack_urls)}"
-    except Exception as exc:
-        summary = f"Не получилось отправить фото: {exc}"
-        send_rich_html(token, task, summary, int(task["message_id"]))
-    _finish_courier(claimed_ids, task, summary, "подтверждённая массовая отправка фото")
+    STATUS_BOARD.start_job(
+        token,
+        task,
+        str(task["id"]),
+        f"Поиск {pending.count} фото",
+        "в очереди на запуск...",
+        send_rich_html,
+    )
+    _BG_EXECUTOR.submit(
+        _execute_pending_image_search_job, token, task, pending, work_dir, claimed_ids
+    )
     return True
 
 
-def _handle_courier_request(
+def _execute_courier_job(
     token: str,
     task: dict[str, Any],
-    unanswered: list[dict[str, Any]],
+    planned: Any,
+    policy_note: str | None,
     claimed_ids: list[str],
-) -> bool:
-    """Download a public link without waiting for the reply model to emit a directive."""
-    found = request_from_messages(task, unanswered)
-    if found is None:
-        return False
-    planned, policy_note = apply_sender_policy(
-        found,
-        sender_id=int(task.get("sender_id") or 0),
-        owner_id=configured_owner_id(),
-    )
+) -> None:
     anchor = int(task.get("message_id") or 0) or None
-    as_document = classify_courier_send_as_document(str(task.get("text") or ""))
-    job = job_directory(CACHE_DIR, str(task["id"]))
-    status_message_id: int | None = None
+    chat_id_key = int(task["chat_id"])
+    job_key = str(task["id"])
+    job = job_directory(CACHE_DIR, job_key)
     try:
-        status_message_id = send_rich_html(
-            token, task, "Качаю файл. Большой ролик пришлю частями.", anchor
-        )
+        STATUS_BOARD.update_job(token, chat_id_key, job_key, "определяю формат...", force=True)
+        as_document = classify_courier_send_as_document(str(task.get("text") or ""))
+        STATUS_BOARD.update_job(token, chat_id_key, job_key, "скачиваю через VPS...", force=True)
         files = download_public_media(
             planned.url,
             job,
@@ -1240,6 +1261,7 @@ def _handle_courier_request(
         if not owner_used and source.stat().st_size > MAX_BOT_UPLOAD_BYTES:
             if not _probe_transport(require_user=False)[0]:
                 limit = min(limit, MAX_BOT_UPLOAD_BYTES)
+        STATUS_BOARD.update_job(token, chat_id_key, job_key, "готовлю части к отправке...", force=True)
         parts, playable = prepare_upload_parts(source, job, limit)
         resolved: int | None = None
         chat_id: int | str
@@ -1260,6 +1282,9 @@ def _handle_courier_request(
         delivery = {**task, "chat_id": chat_id, "thread_id": None}
         same_chat = chat_id == int(task["chat_id"])
         for index, part in enumerate(parts, start=1):
+            STATUS_BOARD.update_job(
+                token, chat_id_key, job_key, f"загружаю в Telegram ({index}/{len(parts)})...", force=True
+            )
             caption = None if len(parts) == 1 and not owner_used else (
                 source.name if len(parts) == 1 else f"{source.name} · часть {index}/{len(parts)}"
             )
@@ -1283,7 +1308,6 @@ def _handle_courier_request(
         )
         send_rich_html(token, task, note, anchor)
         _finish_courier(claimed_ids, task, note, "скачивание и отправка по прямой просьбе")
-        return True
     except Exception as error:
         LOGGER.exception("Courier request failed for task %s", task.get("id"))
         if isinstance(error, subprocess.CalledProcessError):
@@ -1303,11 +1327,36 @@ def _handle_courier_request(
         except Exception:
             LOGGER.warning("Courier error reply failed", exc_info=True)
         _finish_courier(claimed_ids, task, message, "ошибка скачивания или отправки")
-        return True
     finally:
-        if status_message_id:
-            delete_message(token, int(task["chat_id"]), status_message_id)
+        STATUS_BOARD.finish_job(token, chat_id_key, job_key)
         remove_job(job)
+
+
+def _handle_courier_request(
+    token: str,
+    task: dict[str, Any],
+    unanswered: list[dict[str, Any]],
+    claimed_ids: list[str],
+) -> bool:
+    """Download a public link asynchronously without blocking the rest of the queue."""
+    found = request_from_messages(task, unanswered)
+    if found is None:
+        return False
+    planned, policy_note = apply_sender_policy(
+        found,
+        sender_id=int(task.get("sender_id") or 0),
+        owner_id=configured_owner_id(),
+    )
+    STATUS_BOARD.start_job(
+        token,
+        task,
+        str(task["id"]),
+        "Скачивание видео",
+        "запуск в фоне...",
+        send_rich_html,
+    )
+    _BG_EXECUTOR.submit(_execute_courier_job, token, task, planned, policy_note, claimed_ids)
+    return True
 
 
 def process_one(token: str) -> bool:
@@ -1948,6 +1997,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     token = read_token()
+    STATUS_BOARD.cleanup_stale(token, -1003800116774)
     recovered = remote_queue("recover-processing")
     LOGGER.info("Startup processing-task recovery: %s", recovered.strip())
     next_context_sync = 0.0

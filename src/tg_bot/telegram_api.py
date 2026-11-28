@@ -491,6 +491,42 @@ def delete_message(token: str, chat_id: int | str, message_id: int) -> bool:
         return False
 
 
+def pin_message(token: str, chat_id: int | str, message_id: int) -> bool:
+    """Silently pin a status message in a group chat."""
+    try:
+        request = urllib.request.Request(
+            _method_url(token, "pinChatMessage"),
+            data=urllib.parse.urlencode(
+                {
+                    "chat_id": str(chat_id),
+                    "message_id": str(message_id),
+                    "disable_notification": "true",
+                }
+            ).encode(),
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        return bool(payload.get("ok"))
+    except Exception:
+        return False
+
+
+def unpin_message(token: str, chat_id: int | str, message_id: int) -> bool:
+    """Unpin a previously pinned status message."""
+    try:
+        request = urllib.request.Request(
+            _method_url(token, "unpinChatMessage"),
+            data=urllib.parse.urlencode(
+                {"chat_id": str(chat_id), "message_id": str(message_id)}
+            ).encode(),
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        return bool(payload.get("ok"))
+    except Exception:
+        return False
+
+
 def edit_message_text(
     token: str, chat_id: int | str, message_id: int, html_text: str
 ) -> bool:
@@ -506,6 +542,42 @@ def edit_message_text(
                     "parse_mode": "HTML",
                     "disable_web_page_preview": "true",
                 }
+            ).encode(),
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        return bool(payload.get("ok"))
+    except Exception:
+        return False
+
+
+def pin_message(token: str, chat_id: int | str, message_id: int) -> bool:
+    """Silently pin a status message in a group chat."""
+    try:
+        request = urllib.request.Request(
+            _method_url(token, "pinChatMessage"),
+            data=urllib.parse.urlencode(
+                {
+                    "chat_id": str(chat_id),
+                    "message_id": str(message_id),
+                    "disable_notification": "true",
+                }
+            ).encode(),
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        return bool(payload.get("ok"))
+    except Exception:
+        return False
+
+
+def unpin_message(token: str, chat_id: int | str, message_id: int) -> bool:
+    """Unpin a previously pinned status message."""
+    try:
+        request = urllib.request.Request(
+            _method_url(token, "unpinChatMessage"),
+            data=urllib.parse.urlencode(
+                {"chat_id": str(chat_id), "message_id": str(message_id)}
             ).encode(),
         )
         with urllib.request.urlopen(request, timeout=15) as response:
