@@ -472,3 +472,19 @@ def create_sticker_set(
         if not add_payload.get("ok"):
             raise RuntimeError(f"addStickerToSet failed: {add_payload}")
     return f"https://t.me/addstickers/{name}"
+
+
+def delete_message(token: str, chat_id: int | str, message_id: int) -> bool:
+    """Delete one Telegram message via the configured Bot API endpoint."""
+    try:
+        request = urllib.request.Request(
+            _method_url(token, "deleteMessage"),
+            data=urllib.parse.urlencode(
+                {"chat_id": str(chat_id), "message_id": str(message_id)}
+            ).encode(),
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        return bool(payload.get("ok"))
+    except Exception:
+        return False

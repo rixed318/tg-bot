@@ -70,6 +70,12 @@ ANYA_MATERIALS_DIR = Path("/home/rus/dev/rixed-music/data/montage-materials/down
 YT_DLP_BIN = Path(
     os.environ.get("TG_BOT_YTDLP_BIN", "/home/rus/dev/rixed-music/.venv/bin/yt-dlp")
 )
+YTDLP_VIA_VPS = os.environ.get("TG_BOT_YTDLP_VIA_VPS", "1").strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
+}
 
 # Trigger & batching tuning
 GROUP_DEBOUNCE_SECONDS = float(os.environ.get("TG_BOT_DEBOUNCE_SECONDS", "4.0"))

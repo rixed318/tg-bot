@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+import html as html_lib
 import ipaddress
 import logging
 from pathlib import Path
@@ -11,8 +13,9 @@ import re
 import shutil
 import socket
 import subprocess
-from typing import Any
-from urllib.parse import urlsplit
+import time
+from typing import Any, Iterator
+from urllib.parse import quote, urlsplit
 
 from tg_bot.config import (
     AGY_BIN,
@@ -24,18 +27,21 @@ from tg_bot.config import (
     MONTAGE_SCRIPT,
     PHOTO_SUFFIXES,
     RCLONE_BIN,
+    REMOTE_SSH_HOST,
     REPLY_MODEL,
     RIXED_MUSIC_VENV_PY,
     STICKER_GIF_SCRIPT,
     VIDEO_SUFFIXES,
     WORK_DIR,
     YT_DLP_BIN,
+    YTDLP_VIA_VPS,
 )
 
 LOGGER = logging.getLogger("tg_bot.media")
 
 PHOTO_DIRECTIVE = re.compile(r"^\[\[telegram-photo:(?P<path>[^\]]+)\]\]$")
 IMAGE_PROMPT_DIRECTIVE = re.compile(r"^\[\[image-prompt:(?P<prompt>.+)\]\]$")
+IMAGE_SEARCH_DIRECTIVE = re.compile(r"^\[\[image-search:(?P<spec>.+)\]\]$")
 DOWNLOAD_DIRECTIVE = re.compile(r"^\[\[download-url:(?P<url>https?://[^\]]+)\]\]$")
 DOWNLOAD_TO_GROUP_DIRECTIVE = re.compile(
     r"^\[\[download-url-to-group:(?P<url>https?://[^\]]+)\]\]$"
@@ -120,6 +126,28 @@ class AgentResponse:
     camera: str = "auto"
     sticker_pack_title: str | None = None
     emoji_pack_title: str | None = None
+    image_search_query: str | None = None
+    image_search_count: int = 5
+    image_search_pinterest: bool = False
+
+
+def _parse_image_search_spec(raw: str) -> tuple[str, int, bool]:
+    parts = [part.strip() for part in raw.split("|") if part.strip()]
+    count = 5
+    pinterest = False
+    query_parts: list[str] = []
+    for part in parts:
+        lowered = part.lower()
+        if part.isdigit():
+            count = max(1, min(10, int(part)))
+        elif lowered in {"pinterest", "пинтерест", "site:pinterest.com"}:
+            pinterest = True
+        else:
+            query_parts.append(part)
+    query = " ".join(query_parts).strip()
+    if "pinterest" in query.lower() or "пинтерест" in query.lower():
+        pinterest = True
+    return query[:300], count, pinterest
 
 
 def parse_agent_response(response: str, work_dir: Path) -> AgentResponse:
@@ -149,6 +177,9 @@ def parse_agent_response(response: str, work_dir: Path) -> AgentResponse:
     camera = "auto"
     sticker_pack_title: str | None = None
     emoji_pack_title: str | None = None
+    image_search_query: str | None = None
+    image_search_count: int = 5
+    image_search_pinterest: bool = False
 
     for line in response.splitlines():
         stripped = line.strip()
@@ -240,6 +271,14 @@ def parse_agent_response(response: str, work_dir: Path) -> AgentResponse:
         if download_match:
             download_url = download_match.group("url").strip()[:2048]
             continue
+        image_search_match = IMAGE_SEARCH_DIRECTIVE.fullmatch(stripped)
+        if image_search_match:
+            q, cnt, pin = _parse_image_search_spec(image_search_match.group("spec"))
+            if q:
+                image_search_query = q
+                image_search_count = cnt
+                image_search_pinterest = pin
+            continue
         image_match = IMAGE_PROMPT_DIRECTIVE.fullmatch(stripped)
         if image_match:
             candidate = image_match.group("prompt").strip()
@@ -268,6 +307,7 @@ def parse_agent_response(response: str, work_dir: Path) -> AgentResponse:
         text = "Лови готовый стикер." if make_sticker else "Лови гифку."
     if (
         image_prompt
+        or image_search_query
         or download_url
         or copy_current_to_group
         or cutout_photo
@@ -301,6 +341,9 @@ def parse_agent_response(response: str, work_dir: Path) -> AgentResponse:
         camera=camera,
         sticker_pack_title=sticker_pack_title,
         emoji_pack_title=emoji_pack_title,
+        image_search_query=image_search_query,
+        image_search_count=image_search_count,
+        image_search_pinterest=image_search_pinterest,
     )
 
 
@@ -316,6 +359,56 @@ def validate_download_url(url: str) -> None:
             raise ValueError("Локальные и служебные адреса запрещены")
 
 
+@contextmanager
+def _vps_socks_proxy(*, enabled: bool = True) -> Iterator[str | None]:
+    """Open an ephemeral SSH SOCKS5 tunnel to the VPS so downloads use VPS bandwidth."""
+    if not enabled or not YTDLP_VIA_VPS or not REMOTE_SSH_HOST:
+        yield None
+        return
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+    proc = subprocess.Popen(
+        [
+            "ssh",
+            "-N",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-D",
+            f"127.0.0.1:{port}",
+            REMOTE_SSH_HOST,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    proxy_url: str | None = None
+    deadline = time.monotonic() + 4.0
+    try:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                    proxy_url = f"socks5h://127.0.0.1:{port}"
+                    break
+            except OSError:
+                time.sleep(0.1)
+        if proxy_url is None:
+            LOGGER.warning("VPS SOCKS proxy failed to start; falling back to direct network")
+        yield proxy_url
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
 def download_public_media(
     url: str,
     work_dir: Path,
@@ -327,21 +420,23 @@ def download_public_media(
     target = work_dir / "downloads"
     target.mkdir(mode=0o700, exist_ok=True)
     yt_dlp = str(YT_DLP_BIN if YT_DLP_BIN.is_file() else "yt-dlp")
-    command = [
-        yt_dlp,
-        "--no-playlist",
-        "--restrict-filenames",
-        "--max-filesize",
-        max_filesize,
-        "--paths",
-        str(target),
-        "--print",
-        "after_move:filepath",
-        url,
-    ]
-    result = subprocess.run(
-        command, check=True, capture_output=True, text=True, timeout=timeout_seconds
-    )
+    with _vps_socks_proxy() as proxy_url:
+        command = [
+            yt_dlp,
+            "--no-playlist",
+            "--restrict-filenames",
+            "--max-filesize",
+            max_filesize,
+            *(["--proxy", proxy_url] if proxy_url else []),
+            "--paths",
+            str(target),
+            "--print",
+            "after_move:filepath",
+            url,
+        ]
+        result = subprocess.run(
+            command, check=True, capture_output=True, text=True, timeout=timeout_seconds
+        )
     paths = tuple(
         Path(line.strip()).resolve()
         for line in result.stdout.splitlines()
@@ -350,6 +445,80 @@ def download_public_media(
     if not paths or any(not path.is_relative_to(target.resolve()) for path in paths):
         raise RuntimeError("Загрузчик не вернул безопасный файл")
     return paths
+
+
+def _detect_image_suffix(data: bytes) -> str | None:
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
+def search_and_download_images(
+    query: str,
+    work_dir: Path,
+    count: int = 5,
+    *,
+    pinterest_only: bool = False,
+) -> tuple[Path, ...]:
+    """Search public web/Pinterest images via VPS tunnel and save valid photos to outbox."""
+    clamped = max(1, min(10, int(count)))
+    search_query = query.strip()
+    if pinterest_only and "site:pinterest" not in search_query.lower():
+        search_query = f"{search_query} site:pinterest.com"
+    outbox = work_dir / "outbox"
+    outbox.mkdir(parents=True, exist_ok=True)
+    search_url = (
+        f"https://www.bing.com/images/async?q={quote(search_query)}"
+        f"&first=1&count={max(20, clamped * 3)}&adlt=moderate"
+    )
+    ua = (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    )
+    saved: list[Path] = []
+    with _vps_socks_proxy() as proxy_url:
+        curl_base = ["curl", "-fsSL", "--max-time", "15", "-A", ua]
+        if proxy_url:
+            curl_base.extend(["--proxy", proxy_url])
+        html_proc = subprocess.run(
+            [*curl_base, search_url],
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        if html_proc.returncode != 0 or not html_proc.stdout:
+            raise RuntimeError("Не удалось выполнить поиск картинок")
+        raw_urls = re.findall(r"murl&quot;:&quot;(https?://[^&]+?)&quot;", html_proc.stdout)
+        seen: set[str] = set()
+        for raw in raw_urls:
+            if len(saved) >= clamped:
+                break
+            candidate = html_lib.unescape(raw).strip()
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            try:
+                validate_download_url(candidate)
+            except Exception:
+                continue
+            dl = subprocess.run(
+                [*curl_base, "--max-filesize", str(MAX_PHOTO_BYTES), candidate],
+                capture_output=True,
+                timeout=20,
+            )
+            if dl.returncode != 0 or len(dl.stdout) < 1024 or len(dl.stdout) > MAX_PHOTO_BYTES:
+                continue
+            suffix = _detect_image_suffix(dl.stdout)
+            if not suffix:
+                continue
+            out_path = outbox / f"search_{len(saved) + 1:02d}{suffix}"
+            out_path.write_bytes(dl.stdout)
+            saved.append(out_path)
+    return tuple(saved)
 
 
 def generate_image(image_prompt: str, work_dir: Path) -> Path:

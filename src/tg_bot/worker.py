@@ -63,6 +63,7 @@ from tg_bot.media_tools import (
     run_montage,
     run_sticker_or_gif,
     save_chat_video,
+    search_and_download_images,
 )
 from tg_bot.singing_cover import (
     build_singing_cover,
@@ -72,6 +73,7 @@ from tg_bot.singing_cover import (
 from tg_bot.telegram_api import (
     copy_current_message_to_group,
     create_sticker_set,
+    delete_message,
     download_telegram_file,
     resolve_chat_id,
     send_animation,
@@ -1080,8 +1082,11 @@ def _handle_courier_request(
     )
     anchor = int(task.get("message_id") or 0) or None
     job = job_directory(CACHE_DIR, str(task["id"]))
+    status_message_id: int | None = None
     try:
-        send_rich_html(token, task, "Качаю файл. Большой ролик пришлю частями.", anchor)
+        status_message_id = send_rich_html(
+            token, task, "Качаю файл. Большой ролик пришлю частями.", anchor
+        )
         files = download_public_media(
             planned.url,
             job,
@@ -1120,9 +1125,13 @@ def _handle_courier_request(
             try:
                 resolved = resolve_chat_id(token, planned.user_ref or "")
                 chat_id = resolved
-            except Exception:
+            except Exception as exc:
                 if not owner_used or not planned.user_ref:
-                    raise
+                    raise RuntimeError(
+                        f"Пользователь {planned.user_ref} не запускал бота в ЛС, "
+                        "поэтому бот не может написать первым. Добавь «от моего имени», "
+                        "чтобы отправить с твоего аккаунта."
+                    ) from exc
                 chat_id = planned.user_ref
         else:
             chat_id = target_chat_id(planned, task, resolved)
@@ -1174,6 +1183,8 @@ def _handle_courier_request(
         _finish_courier(claimed_ids, task, message, "ошибка скачивания или отправки")
         return True
     finally:
+        if status_message_id:
+            delete_message(token, int(task["chat_id"]), status_message_id)
         remove_job(job)
 
 
@@ -1457,6 +1468,18 @@ def process_one(token: str) -> bool:
                 except Exception as exc:
                     LOGGER.warning("Image generation failed for task %s: %s", task_id, exc)
 
+            searched_photos: tuple[Path, ...] = ()
+            if parsed.image_search_query:
+                try:
+                    searched_photos = search_and_download_images(
+                        parsed.image_search_query,
+                        work_dir,
+                        count=parsed.image_search_count,
+                        pinterest_only=parsed.image_search_pinterest,
+                    )
+                except Exception as exc:
+                    LOGGER.warning("Image search failed for task %s: %s", task_id, exc)
+
             if parsed.download_url:
                 download_dir = job_directory(CACHE_DIR, f"llm-{task_id}")
                 remove_job(download_dir)
@@ -1664,9 +1687,9 @@ def process_one(token: str) -> bool:
                 )
 
             outgoing_photos = (
-                (*parsed.photos, generated_photo)
+                (*parsed.photos, *searched_photos, generated_photo)
                 if generated_photo is not None
-                else parsed.photos
+                else (*parsed.photos, *searched_photos)
             )
             for p in outgoing_photos:
                 if p.suffix.lower() == ".webp" or "sticker" in p.name.lower():
