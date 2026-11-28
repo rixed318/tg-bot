@@ -1656,7 +1656,14 @@ def process_one(token: str) -> bool:
             pending_image_question_asked = False
             searched_photos: tuple[Path, ...] = ()
             if parsed.image_search_query:
-                send_photos_to_chat = not (parsed.make_sticker or parsed.make_emoji)
+                task_lower = str(task.get("text") or "").lower()
+                make_sticker = parsed.make_sticker or bool(
+                    re.search(r"\bстикер(?:пак|а|ы|ов)?\b", task_lower)
+                )
+                make_emoji = parsed.make_emoji or bool(
+                    re.search(r"\bэмодзи(?:пак|а|ов|ков)?\b", task_lower)
+                )
+                send_photos_to_chat = not (make_sticker or make_emoji)
                 if parsed.image_search_count >= CONFIRM_THRESHOLD:
                     q_text = (
                         f"Реально? Найти и отправить {parsed.image_search_count} фото?"
@@ -1678,8 +1685,8 @@ def process_one(token: str) -> bool:
                             pinterest_only=parsed.image_search_pinterest,
                             question_message_id=q_mid,
                             created_at=time.time(),
-                            also_make_sticker=parsed.make_sticker,
-                            also_make_emoji=parsed.make_emoji,
+                            also_make_sticker=make_sticker,
+                            also_make_emoji=make_emoji,
                             pack_title=parsed.sticker_pack_title or parsed.emoji_pack_title,
                             send_to_chat=send_photos_to_chat,
                         )

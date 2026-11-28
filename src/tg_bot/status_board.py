@@ -55,16 +55,17 @@ class StatusBoardManager:
 
     def cleanup_stale(self, token: str, chat_id: int) -> None:
         path = self._state_file(chat_id)
-        if not path.is_file():
-            return
-        try:
-            mid = int(json.loads(path.read_text(encoding="utf-8")).get("message_id") or 0)
-        except Exception:
-            mid = 0
-        if mid > 0:
-            unpin_message(token, chat_id, mid)
-            delete_message(token, chat_id, mid)
-        path.unlink(missing_ok=True)
+        if path.is_file():
+            try:
+                mid = int(json.loads(path.read_text(encoding="utf-8")).get("message_id") or 0)
+            except Exception:
+                mid = 0
+            if mid > 0:
+                unpin_message(token, chat_id, mid)
+                delete_message(token, chat_id, mid)
+            path.unlink(missing_ok=True)
+        if chat_id < 0:
+            self._run_pin_cleanup(chat_id, cleanup_stale_boards=True)
 
     def _render(self, board: _ChatBoard) -> str:
         lines = ["🤖 <b>Тау бао сейчас работает:</b>"]
@@ -112,31 +113,50 @@ class StatusBoardManager:
                     board.is_pinned = True
                     threading.Thread(
                         target=self._delete_pin_service_async,
-                        args=(chat_id,),
+                        args=(chat_id, board.message_id, True),
                         daemon=True,
                     ).start()
 
     @staticmethod
-    def _delete_pin_service_async(chat_id: int) -> None:
-        time.sleep(0.8)
+    def _run_pin_cleanup(
+        chat_id: int,
+        *,
+        keep_id: int = 0,
+        cleanup_stale_boards: bool = False,
+    ) -> None:
         userbot_py = Path.home() / ".local" / "share" / "rixed-joke-userbot" / "venv" / "bin" / "python"
         transport = Path(__file__).resolve().with_name("premium_transport.py")
         py_bin = str(userbot_py) if userbot_py.is_file() else sys.executable
+        cmd = [
+            py_bin,
+            str(transport),
+            "--chat-id",
+            str(chat_id),
+            "--require-user",
+            "--delete-pin-service",
+        ]
+        if cleanup_stale_boards:
+            cmd.append("--cleanup-stale-boards")
+            if keep_id > 0:
+                cmd.extend(["--keep-id", str(keep_id)])
         try:
-            subprocess.run(
-                [
-                    py_bin,
-                    str(transport),
-                    "--chat-id",
-                    str(chat_id),
-                    "--require-user",
-                    "--delete-pin-service",
-                ],
-                capture_output=True,
-                timeout=15,
-            )
+            subprocess.run(cmd, capture_output=True, timeout=20)
         except Exception:
             pass
+
+    @classmethod
+    def _delete_pin_service_async(
+        cls,
+        chat_id: int,
+        keep_id: int = 0,
+        cleanup_stale_boards: bool = False,
+    ) -> None:
+        time.sleep(0.8)
+        cls._run_pin_cleanup(
+            chat_id,
+            keep_id=keep_id,
+            cleanup_stale_boards=cleanup_stale_boards,
+        )
 
     def update_job(
         self,

@@ -157,7 +157,7 @@ def run_image_search_delivery(
                 )
                 _update_progress("📤 Отправлено фото", min(total, start + len(batch)), total, force=True)
                 if start + 10 < total:
-                    time.sleep(0.6)
+                    time.sleep(3.0 if total > 20 else 1.0)
         return photos
     finally:
         if progress_msg_id:

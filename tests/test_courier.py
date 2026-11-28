@@ -172,3 +172,51 @@ def test_request_from_messages_does_not_steal_old_url_for_meme_photo_request() -
         {"sender_id": 10, "text": "Скачай https://www.youtube.com/watch?v=59i2rvz1P4E"},
     ]
     assert request_from_messages(task, unanswered) is None
+
+
+def test_classify_courier_send_options_extracts_caption_when_llm_unavailable(monkeypatch) -> None:
+    from tg_bot import courier, llm_client
+
+    monkeypatch.setattr(
+        llm_client,
+        "run_llm_prompt",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("offline")),
+    )
+    as_doc, caption = courier.classify_courier_send_options(
+        "Скачай и отправь в личку @ravkk1n от моего имени этот видос с текстом: просветись, гондончик https://www.youtube.com/watch?v=59i2rvz1P4E"
+    )
+    assert as_doc is False
+    assert caption == "просветись, гондончик"
+
+
+def test_requests_post_with_429_retry_retries_and_succeeds(monkeypatch) -> None:
+    from tg_bot import telegram_api
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(telegram_api.time, "sleep", lambda s: sleeps.append(s))
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: dict) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self) -> dict:
+            return self._payload
+
+    calls = 0
+
+    def fake_post(_url, **_kw):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return FakeResp(429, {"ok": False, "parameters": {"retry_after": 3}})
+        return FakeResp(200, {"ok": True})
+
+    monkeypatch.setattr(telegram_api.requests, "post", fake_post)
+    resp = telegram_api._requests_post_with_429_retry(
+        "https://example.invalid",
+        lambda: ({"data": {}}, []),
+    )
+    assert resp.status_code == 200
+    assert calls == 2
+    assert sleeps == [4]

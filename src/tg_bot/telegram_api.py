@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import time
 from typing import Any
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -30,6 +31,60 @@ from tg_bot.delete_messages import record_bot_message
 
 def _method_url(token: str, method: str) -> str:
     return f"{BOT_API_BASE}/bot{token}/{method}"
+
+
+def _retry_after_seconds(payload: Any, default: int = 5) -> int:
+    try:
+        retry = int((payload or {}).get("parameters", {}).get("retry_after") or default)
+    except Exception:
+        retry = default
+    return min(max(retry, 1) + 1, 65)
+
+
+def _urlopen_with_429_retry(
+    request: urllib.request.Request, *, timeout: int = 30, max_retries: int = 5
+) -> dict[str, Any]:
+    for attempt in range(max_retries + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code != 429 or attempt >= max_retries:
+                raise
+            try:
+                body = json.loads(exc.read().decode("utf-8"))
+            except Exception:
+                body = {}
+            time.sleep(_retry_after_seconds(body))
+    raise RuntimeError("Unreachable 429 retry loop")
+
+
+def _requests_post_with_429_retry(
+    url: str,
+    make_kwargs: Any,
+    *,
+    timeout: tuple[int, int] = (30, 120),
+    max_retries: int = 5,
+) -> requests.Response:
+    for attempt in range(max_retries + 1):
+        kwargs, closables = make_kwargs()
+        try:
+            response = requests.post(url, timeout=timeout, **kwargs)
+        finally:
+            for fh in closables:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+        if response.status_code == 429 and attempt < max_retries:
+            try:
+                body = response.json()
+            except Exception:
+                body = {}
+            time.sleep(_retry_after_seconds(body))
+            continue
+        return response
+    raise RuntimeError("Unreachable 429 retry loop")
 
 
 def _file_url(token: str, file_path: str) -> str:
@@ -165,8 +220,7 @@ def send_rich_html(
         _method_url(token, "sendMessage"),
         data=urllib.parse.urlencode(params).encode(),
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        payload = json.loads(response.read().decode())
+    payload = _urlopen_with_429_retry(request, timeout=30)
     if not payload.get("ok"):
         raise RuntimeError(str(payload))
     return int(payload["result"]["message_id"])
@@ -200,13 +254,16 @@ def _send_multipart(
     if extra_fields:
         fields.update(extra_fields)
     content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-    with path.open("rb") as source:
-        response = requests.post(
-            _method_url(token, method),
-            data=fields,
-            files={file_field: (path.name, source, content_type)},
-            timeout=(30, timeout),
-        )
+
+    def _make_kwargs() -> tuple[dict[str, Any], list[Any]]:
+        source = path.open("rb")
+        return {"data": fields, "files": {file_field: (path.name, source, content_type)}}, [source]
+
+    response = _requests_post_with_429_retry(
+        _method_url(token, method),
+        _make_kwargs,
+        timeout=(30, timeout),
+    )
     response.raise_for_status()
     payload = response.json()
     if not payload.get("ok"):
@@ -441,8 +498,7 @@ def create_sticker_set(
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
+    payload = _urlopen_with_429_retry(req, timeout=120)
     if not payload.get("ok"):
         raise RuntimeError(f"createNewStickerSet failed: {payload}")
 
@@ -457,17 +513,21 @@ def create_sticker_set(
             "emoji_list": [emoji],
         }
         content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        with path.open("rb") as source:
-            response = requests.post(
-                _method_url(token, "addStickerToSet"),
-                data={
-                    "user_id": str(user_id),
-                    "name": name,
-                    "sticker": json.dumps(sticker_spec, ensure_ascii=False),
-                },
-                files={"sticker": (path.name, source, content_type)},
-                timeout=(30, 120),
-            )
+        form_data = {
+            "user_id": str(user_id),
+            "name": name,
+            "sticker": json.dumps(sticker_spec, ensure_ascii=False),
+        }
+
+        def _make_add_kwargs(p: Path = path, ct: str = content_type) -> tuple[dict[str, Any], list[Any]]:
+            src = p.open("rb")
+            return {"data": form_data, "files": {"sticker": (p.name, src, ct)}}, [src]
+
+        response = _requests_post_with_429_retry(
+            _method_url(token, "addStickerToSet"),
+            _make_add_kwargs,
+            timeout=(30, 120),
+        )
         response.raise_for_status()
         add_payload = response.json()
         if not add_payload.get("ok"):
@@ -618,18 +678,20 @@ def send_photo_album(
             data["message_thread_id"] = str(thread_id)
         if start == 0 and reply_to_message_id is not None:
             data["reply_to_message_id"] = str(reply_to_message_id)
-        opened = []
-        try:
-            files = {}
-            for i, path in enumerate(batch):
+        def _make_group_kwargs(items: list[Path] = batch, form: dict[str, str] = data) -> tuple[dict[str, Any], list[Any]]:
+            files: dict[str, Any] = {}
+            closables: list[Any] = []
+            for i, path in enumerate(items):
                 ctype = mimetypes.guess_type(path.name)[0] or "image/jpeg"
                 fh = path.open("rb")
-                opened.append(fh)
+                closables.append(fh)
                 files[f"p{i}"] = (path.name, fh, ctype)
-            resp = requests.post(
+            return {"data": form, "files": files}, closables
+
+        try:
+            resp = _requests_post_with_429_retry(
                 _method_url(token, "sendMediaGroup"),
-                data=data,
-                files=files,
+                _make_group_kwargs,
                 timeout=(30, 120),
             )
             resp.raise_for_status()
@@ -653,7 +715,4 @@ def send_photo_album(
                     )
                 except Exception:
                     continue
-        finally:
-            for fh in opened:
-                fh.close()
     return sent_ids

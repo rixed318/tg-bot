@@ -84,10 +84,18 @@ def main() -> None:
     parser.add_argument("--require-user", action="store_true")
     parser.add_argument("--probe", action="store_true")
     parser.add_argument("--delete-pin-service", action="store_true")
+    parser.add_argument("--cleanup-stale-boards", action="store_true")
+    parser.add_argument("--keep-id", type=int, default=0)
     args = parser.parse_args()
     if args.require_bot and args.require_user:
         raise SystemExit("Choose either the bot session or the owner session")
-    if not args.probe and not args.delete_pin_service and not args.file and not args.html_file:
+    if (
+        not args.probe
+        and not args.delete_pin_service
+        and not args.cleanup_stale_boards
+        and not args.file
+        and not args.html_file
+    ):
         raise SystemExit("Provide --file or --html-file")
     if not args.probe and args.chat_id is None:
         raise SystemExit("Provide --chat-id")
@@ -117,18 +125,39 @@ def main() -> None:
             print(f"bot={int(bool(me.bot))} premium={int(bool(me.premium))}")
             return
         chat = parse_chat(str(args.chat_id))
-        if args.delete_pin_service:
-            from telethon.tl.types import MessageActionPinMessage, MessageService
+        if args.delete_pin_service or args.cleanup_stale_boards:
+            from telethon.tl.types import (
+                InputMessagesFilterPinned,
+                MessageActionPinMessage,
+                MessageService,
+            )
+
+            removed = 0
+            if args.cleanup_stale_boards:
+                stale_ids = [
+                    m.id
+                    for m in client.iter_messages(chat, filter=InputMessagesFilterPinned(), limit=30)
+                    if m.id != args.keep_id and "Тау бао сейчас работает:" in (m.raw_text or "")
+                ]
+                for mid in stale_ids:
+                    try:
+                        client.unpin_message(chat, mid)
+                    except Exception:
+                        pass
+                if stale_ids:
+                    client.delete_messages(chat, stale_ids)
+                    removed += len(stale_ids)
 
             to_del = [
                 m.id
-                for m in client.iter_messages(chat, limit=5)
+                for m in client.iter_messages(chat, limit=30)
                 if isinstance(m, MessageService)
                 and isinstance(m.action, MessageActionPinMessage)
             ]
             if to_del:
                 client.delete_messages(chat, to_del)
-            print(len(to_del))
+                removed += len(to_del)
+            print(removed)
             return
         reply_to = args.reply_to if isinstance(chat, int) and chat < 0 else None
         if args.html_file:

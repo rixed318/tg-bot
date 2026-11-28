@@ -43,3 +43,22 @@ def test_status_board_pins_only_for_two_or_more_jobs_and_cleans_up(
     board.finish_job("tok", -1003800116774, "273")
     assert unpinned == [555]
     assert deleted == [555]
+
+
+def test_status_board_cleanup_stale_triggers_group_board_cleanup(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(sb, "CACHE_DIR", tmp_path)
+    calls: list[tuple[int, int, bool]] = []
+    monkeypatch.setattr(
+        sb.StatusBoardManager,
+        "_run_pin_cleanup",
+        staticmethod(
+            lambda chat_id, keep_id=0, cleanup_stale_boards=False: calls.append(
+                (chat_id, keep_id, cleanup_stale_boards)
+            )
+        ),
+    )
+    board = sb.StatusBoardManager()
+    board.cleanup_stale("tok", -1003800116774)
+    assert calls == [(-1003800116774, 0, True)]

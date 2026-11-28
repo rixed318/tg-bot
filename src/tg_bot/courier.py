@@ -384,10 +384,34 @@ def configured_owner_id() -> int:
     return int(raw) if raw.isdigit() else 0
 
 
+def _extract_custom_caption_fallback(text: str) -> str | None:
+    """Deterministically extract an explicit caption like 'с текстом: ...' when LLM fails or omits it."""
+    if not text:
+        return None
+    patterns = (
+        r"(?:с\s+(?:текстом|подписью|сообщением|комментарием|комментом)|подпиши(?:\s+как)?)\s*[:\-–—]?\s*(.+)",
+        r"(?:напиши\s+(?:ему|ей|им|туда|в\s+личку)?)\s*[:\-–—]\s*(.+)",
+    )
+    for pat in patterns:
+        match = re.search(pat, text, re.IGNORECASE | re.DOTALL)
+        if not match:
+            continue
+        raw = match.group(1).strip()
+        raw = re.split(r"https?://\S+", raw, maxsplit=1)[0].strip()
+        raw = raw.strip(" \t\r\n\"'«»“”")
+        if raw:
+            return raw[:1024]
+    return None
+
+
 def classify_courier_send_options(text: str) -> tuple[bool, str | None]:
     """Ask the fast LLM if the user asked for document mode and/or an exact custom caption."""
     if not text or not text.strip():
         return False, None
+    fallback_caption = _extract_custom_caption_fallback(text)
+    fallback_doc = bool(
+        re.search(r"\b(?:документом|файлом|без\s+сжатия)\b", text, re.IGNORECASE)
+    )
     try:
         from tg_bot.config import TRIGGER_MODEL
         from tg_bot.llm_client import run_llm_prompt
@@ -402,19 +426,24 @@ def classify_courier_send_options(text: str) -> tuple[bool, str | None]:
             'Верни ТОЛЬКО JSON: {"as_document": false, "caption": null}.\n\n'
             f"Сообщение: {text[:600]}"
         )
-        raw = run_llm_prompt(prompt, model=TRIGGER_MODEL, timeout_seconds=15, json_output=True)
+        raw = run_llm_prompt(
+            prompt,
+            work_dir=Path.cwd(),
+            model_id=TRIGGER_MODEL,
+            timeout_seconds=15,
+        )
         import json
 
         match = re.search(r"\{.*\}", raw, re.DOTALL)
         if not match:
-            return False, None
+            return fallback_doc, fallback_caption
         data = json.loads(match.group(0))
-        as_doc = bool(data.get("as_document"))
+        as_doc = bool(data.get("as_document")) or fallback_doc
         raw_cap = data.get("caption")
-        caption = str(raw_cap).strip()[:1024] if raw_cap else None
+        caption = str(raw_cap).strip()[:1024] if raw_cap else fallback_caption
         return as_doc, (caption or None)
     except Exception:
-        return False, None
+        return fallback_doc, fallback_caption
 
 
 def classify_courier_send_as_document(text: str) -> bool:
