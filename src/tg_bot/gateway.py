@@ -9,6 +9,7 @@ import logging
 import mimetypes
 import os
 from pathlib import Path
+import re
 import time
 from urllib.parse import quote
 
