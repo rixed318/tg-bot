@@ -17,6 +17,7 @@ from tg_bot.config import (
     TRIGGER_MODEL,
     read_bot_username,
 )
+from tg_bot.courier import request_from_messages
 from tg_bot.llm_client import run_llm_prompt
 from tg_bot.personas import get_persona_prompt
 
@@ -223,6 +224,18 @@ def evaluate_trigger(
     """Read incoming messages and have the model set its own reply/skip flag."""
     available_ids = [int(item["message_id"]) for item in unanswered if item.get("message_id")]
 
+    # A download-and-send request is a direct command, including in the group
+    # and during the cooldown that suppresses ordinary chatter.
+    if request_from_messages(task, unanswered) is not None:
+        targets = tuple(available_ids[-4:] or available_ids)
+        return TriggerDecision(
+            should_reply=True,
+            flag="reply",
+            reason="просьба скачать файл и отправить его",
+            target_message_ids=targets,
+            explicit=True,
+        )
+
     if is_explicit_call(task):
         # Keep the explicit message as primary target; only attach immediately preceding
         # bare-media items (without substantive text), never unrelated prior requests.
@@ -253,6 +266,18 @@ def evaluate_trigger(
             should_reply=False,
             flag="skip",
             reason=f"кулдаун после прошлого ГС ({elapsed:.0f}с < {cooldown_seconds:.0f}с)",
+            target_message_ids=(),
+            explicit=False,
+        )
+
+    # A spontaneous interjection is only considered after an actual exchange
+    # has formed. This keeps one-off human remarks away from the LLM entirely
+    # and enforces the same 3–5 message threshold stated in the prompt.
+    if len(unanswered) < 3:
+        return TriggerDecision(
+            should_reply=False,
+            flag="skip",
+            reason=f"для инициативного ответа накопилось только {len(unanswered)} из 3 сообщений",
             target_message_ids=(),
             explicit=False,
         )
@@ -390,7 +415,7 @@ def build_reply_prompt(
 {persona_ref_note}
 - Генерация картинки: вызови свой встроенный инструмент генерации (`image_gen` в Grok/Codex или подагент `image-generator` в Gemini) и ОБЯЗАТЕЛЬНО скопируй полученный файл в `{work_dir}/outbox/generated.jpg` (или `.png`) через `cp`, либо используй `[[image-prompt:...]]`. Всё, что попадёт в `{work_dir}/outbox/`, отправится в чат автоматически!
 - Генерация видео: если пользователь просит **сгенерировать видео** (или «фото + видео»), используй СВОЙ встроенный инструмент генерации видео (`video_gen` / нативную видеогенерацию модели) и скопируй `.mp4` в `{work_dir}/outbox/video.mp4`! НЕ подменяй генерацию видео программным монтажом (`telegram_bot_montage.py`), если пользователь не просил именно монтаж/эдит из готовых файлов.
-- Скачивание по ссылке: `[[download-url:https://...]]` или `[[download-url-to-group:https://...]]`.
+- Скачивание по ссылке бот выполняет сам, когда человек просит скачать или отправить ролик. По умолчанию файл уходит от бота. «От моего имени» — только если это сказано прямо. Если директива всё же нужна: `[[download-url:https://...]]` для текущего чата или `[[download-url-to-group:https://...]]` для группы. Большой файл режется на части кодом, в озвучке не обещай размер частей.
 - Отправить текущий файл из ЛС в группу: `[[copy-current-message-to-group]]`.
 - Не грепай код самого бота. Выполни действие (если просили) и сразу выдай финальный текст для озвучки в ГС!
 

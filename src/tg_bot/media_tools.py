@@ -316,25 +316,32 @@ def validate_download_url(url: str) -> None:
             raise ValueError("Локальные и служебные адреса запрещены")
 
 
-def download_public_media(url: str, work_dir: Path) -> tuple[Path, ...]:
+def download_public_media(
+    url: str,
+    work_dir: Path,
+    *,
+    max_filesize: str = "4G",
+    timeout_seconds: int = 1200,
+) -> tuple[Path, ...]:
     validate_download_url(url)
     target = work_dir / "downloads"
     target.mkdir(mode=0o700, exist_ok=True)
     yt_dlp = str(YT_DLP_BIN if YT_DLP_BIN.is_file() else "yt-dlp")
     command = [
         yt_dlp,
-        "--playlist-items",
-        "1",
+        "--no-playlist",
         "--restrict-filenames",
         "--max-filesize",
-        "4G",
+        max_filesize,
         "--paths",
         str(target),
         "--print",
         "after_move:filepath",
         url,
     ]
-    result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=1200)
+    result = subprocess.run(
+        command, check=True, capture_output=True, text=True, timeout=timeout_seconds
+    )
     paths = tuple(
         Path(line.strip()).resolve()
         for line in result.stdout.splitlines()

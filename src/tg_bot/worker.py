@@ -34,6 +34,18 @@ from tg_bot.config import (
     WORK_DIR,
     read_token,
 )
+from tg_bot.courier import (
+    apply_sender_policy,
+    configured_owner_id,
+    delivery_note,
+    job_directory,
+    max_filesize_arg,
+    part_limit_bytes,
+    prepare_upload_parts,
+    remove_job,
+    request_from_messages,
+    target_chat_id,
+)
 from tg_bot.delete_messages import delete_bot_messages, record_bot_message
 from tg_bot.drive_sync import (
     archive_on_drive,
@@ -61,6 +73,7 @@ from tg_bot.telegram_api import (
     copy_current_message_to_group,
     create_sticker_set,
     download_telegram_file,
+    resolve_chat_id,
     send_animation,
     send_chat_action,
     send_document,
@@ -941,21 +954,227 @@ def _send_rich_reply(
     return message_ids[0], html_text
 
 
-def _send_large_document(task: dict[str, Any], path: Path, reply_to_message_id: int | None) -> int:
-    command = [
+def _transport_command(*extra: str) -> list[str]:
+    return [
         "/home/rus/.local/share/rixed-joke-userbot/venv/bin/python",
         str(Path(__file__).resolve().with_name("premium_transport.py")),
+        *extra,
+    ]
+
+
+def _probe_transport(*, require_user: bool) -> tuple[bool, bool, str]:
+    result = subprocess.run(
+        _transport_command("--probe", "--require-user" if require_user else "--require-bot"),
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "сессия недоступна").strip().splitlines()
+        return False, False, (detail[-1] if detail else "сессия недоступна")[:300]
+    line = (result.stdout or "").strip().splitlines()
+    premium = bool(line) and "premium=1" in line[-1]
+    return True, premium, ""
+
+
+def _send_via_transport(
+    task: dict[str, Any],
+    path: Path,
+    *,
+    caption: str,
+    as_video: bool,
+    require_user: bool,
+    reply_to_message_id: int | None,
+) -> int:
+    command = _transport_command(
         "--chat-id",
         str(task["chat_id"]),
         "--file",
         str(path),
-    ]
+        "--caption",
+        caption,
+        "--require-user" if require_user else "--require-bot",
+    )
+    if as_video:
+        command.append("--as-video")
     if reply_to_message_id is not None:
         command.extend(["--reply-to", str(reply_to_message_id)])
-    result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=3600)
+    result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=7200)
     mid = int(result.stdout.strip().splitlines()[-1])
-    record_bot_message(int(task["chat_id"]), mid, int(task.get("id") or 0))
+    raw_chat = task["chat_id"]
+    if isinstance(raw_chat, int) or (isinstance(raw_chat, str) and raw_chat.lstrip("-").isdigit()):
+        record_bot_message(int(raw_chat), mid, int(task.get("id") or 0))
     return mid
+
+
+def _deliver_courier_part(
+    token: str,
+    task: dict[str, Any],
+    path: Path,
+    *,
+    reply_to_message_id: int | None,
+    caption: str | None,
+    as_video: bool,
+    require_user: bool,
+) -> None:
+    """Send one piece. Small bot uploads stay on Bot API; large pieces use MTProto."""
+    use_bot_api = (
+        not require_user
+        and isinstance(task.get("chat_id"), int)
+        and path.stat().st_size <= MAX_BOT_UPLOAD_BYTES
+    )
+    if use_bot_api:
+        suffix = path.suffix.lower()
+        if as_video and suffix in VIDEO_SUFFIXES:
+            send_video(token, task, path, reply_to_message_id, caption=caption)
+        else:
+            send_document(token, task, path, reply_to_message_id, caption=caption)
+        return
+    _send_via_transport(
+        task,
+        path,
+        caption=caption or path.name,
+        as_video=as_video and path.suffix.lower() in VIDEO_SUFFIXES,
+        require_user=require_user,
+        reply_to_message_id=reply_to_message_id,
+    )
+
+
+def _finish_courier(
+    claimed_ids: list[str],
+    task: dict[str, Any],
+    response: str,
+    reason: str,
+) -> None:
+    remote_queue(
+        "complete",
+        "--ids",
+        ",".join(claimed_ids),
+        "--response-base64",
+        encoded(response),
+        "--flag",
+        "reply",
+        "--reason-base64",
+        encoded(reason),
+        "--answered-up-to",
+        str(task["message_id"]),
+        "--primary-id",
+        str(task["id"]),
+    )
+
+
+def _handle_courier_request(
+    token: str,
+    task: dict[str, Any],
+    unanswered: list[dict[str, Any]],
+    claimed_ids: list[str],
+) -> bool:
+    """Download a public link without waiting for the reply model to emit a directive."""
+    found = request_from_messages(task, unanswered)
+    if found is None:
+        return False
+    planned, policy_note = apply_sender_policy(
+        found,
+        sender_id=int(task.get("sender_id") or 0),
+        owner_id=configured_owner_id(),
+    )
+    anchor = int(task.get("message_id") or 0) or None
+    job = job_directory(CACHE_DIR, str(task["id"]))
+    try:
+        send_rich_html(token, task, "Качаю файл. Большой ролик пришлю частями.", anchor)
+        files = download_public_media(
+            planned.url,
+            job,
+            max_filesize=max_filesize_arg(shutil.disk_usage(job).free),
+            timeout_seconds=3 * 3600,
+        )
+        if not files:
+            raise RuntimeError("Загрузчик не вернул файл")
+        source = max(files, key=lambda item: item.stat().st_size)
+        owner_used = False
+        owner_premium = False
+        extra = policy_note
+        if planned.as_owner:
+            ready, premium, _detail = _probe_transport(require_user=True)
+            if ready:
+                owner_used = True
+                owner_premium = premium
+                if not premium:
+                    extra = (
+                        f"{extra} На личном аккаунте нет Premium, поэтому части по 1.9 ГБ."
+                        if extra
+                        else "На личном аккаунте нет Premium, поэтому части по 1.9 ГБ."
+                    )
+            else:
+                planned = replace(planned, as_owner=False)
+                fallback = "Личный аккаунт не подключён, поэтому отправляю от бота."
+                extra = f"{extra} {fallback}".strip() if extra else fallback
+        limit = part_limit_bytes(as_owner=owner_used, owner_premium=owner_premium)
+        if not owner_used and source.stat().st_size > MAX_BOT_UPLOAD_BYTES:
+            if not _probe_transport(require_user=False)[0]:
+                limit = min(limit, MAX_BOT_UPLOAD_BYTES)
+        parts, playable = prepare_upload_parts(source, job, limit)
+        resolved: int | None = None
+        chat_id: int | str
+        if planned.destination == "user":
+            try:
+                resolved = resolve_chat_id(token, planned.user_ref or "")
+                chat_id = resolved
+            except Exception:
+                if not owner_used or not planned.user_ref:
+                    raise
+                chat_id = planned.user_ref
+        else:
+            chat_id = target_chat_id(planned, task, resolved)
+        delivery = {**task, "chat_id": chat_id, "thread_id": None}
+        same_chat = chat_id == int(task["chat_id"])
+        for index, part in enumerate(parts, start=1):
+            caption = None if len(parts) == 1 and not owner_used else (
+                source.name if len(parts) == 1 else f"{source.name} · часть {index}/{len(parts)}"
+            )
+            _deliver_courier_part(
+                token,
+                delivery,
+                part,
+                reply_to_message_id=anchor if same_chat and index == 1 else None,
+                caption=caption,
+                as_video=playable,
+                require_user=owner_used,
+            )
+        note = delivery_note(
+            file_size=source.stat().st_size,
+            part_count=len(parts),
+            part_limit=limit,
+            owner_used=owner_used,
+            destination=planned.destination,
+            playable=playable and len(parts) > 1,
+            extra=extra,
+        )
+        send_rich_html(token, task, note, anchor)
+        _finish_courier(claimed_ids, task, note, "скачивание и отправка по прямой просьбе")
+        return True
+    except Exception as error:
+        LOGGER.exception("Courier request failed for task %s", task.get("id"))
+        if isinstance(error, subprocess.CalledProcessError):
+            detail = error.stderr or error.stdout or str(error)
+        else:
+            detail = str(error)
+        message = str(detail).strip().splitlines()[-1][:300] or "не получилось скачать файл"
+        try:
+            import html as html_lib
+
+            send_rich_html(
+                token,
+                task,
+                f"Не смог скачать или отправить: {html_lib.escape(message)}",
+                anchor,
+            )
+        except Exception:
+            LOGGER.warning("Courier error reply failed", exc_info=True)
+        _finish_courier(claimed_ids, task, message, "ошибка скачивания или отправки")
+        return True
+    finally:
+        remove_job(job)
 
 
 def process_one(token: str) -> bool:
@@ -1079,6 +1298,10 @@ def process_one(token: str) -> bool:
                     "--reason-base64",
                     encoded("группа на паузе (/mute)"),
                 )
+                _schedule_drive_sync()
+                return True
+
+            if _handle_courier_request(token, task, unanswered, claimed_ids):
                 _schedule_drive_sync()
                 return True
 
@@ -1235,15 +1458,28 @@ def process_one(token: str) -> bool:
                     LOGGER.warning("Image generation failed for task %s: %s", task_id, exc)
 
             if parsed.download_url:
-                downloaded_files = download_public_media(parsed.download_url, work_dir)
+                download_dir = job_directory(CACHE_DIR, f"llm-{task_id}")
+                remove_job(download_dir)
+                download_dir = job_directory(CACHE_DIR, f"llm-{task_id}")
+                try:
+                    budget = max_filesize_arg(shutil.disk_usage(download_dir).free)
+                except RuntimeError:
+                    budget = "4G"
+                downloaded_files = download_public_media(
+                    parsed.download_url,
+                    download_dir,
+                    max_filesize=budget,
+                    timeout_seconds=3 * 3600,
+                )
                 for index, path in enumerate(downloaded_files, start=1):
                     save_chat_video(task, path)
-                    archive_on_drive(
-                        path,
-                        task,
-                        category="downloads",
-                        stable_key=f"download:{task_id}:{index}:{parsed.download_url}",
-                    )
+                    if path.stat().st_size <= 200 * 1024 * 1024:
+                        archive_on_drive(
+                            path,
+                            task,
+                            category="downloads",
+                            stable_key=f"download:{task_id}:{index}:{parsed.download_url}",
+                        )
 
             if (parsed.make_sticker or parsed.make_emoji or parsed.cutout_photo) and not any(
                 "sticker" in p.name.lower() or p.suffix.lower() in (".webp", ".webm") for p in downloaded_files
@@ -1454,14 +1690,26 @@ def process_one(token: str) -> bool:
                     send_sticker(token, delivery_task, path, delivery_reply_id)
                 elif sfx == ".gif" or (sfx == ".mp4" and "anim" in name_lower):
                     send_animation(token, delivery_task, path, delivery_reply_id)
-                elif sfx in VIDEO_SUFFIXES and path.stat().st_size <= MAX_BOT_UPLOAD_BYTES:
+                elif path.stat().st_size <= MAX_BOT_UPLOAD_BYTES and sfx in VIDEO_SUFFIXES:
                     send_video(token, delivery_task, path, delivery_reply_id)
                 elif path.stat().st_size <= MAX_BOT_UPLOAD_BYTES:
                     send_document(token, delivery_task, path, delivery_reply_id)
                 else:
-                    raise ValueError(
-                        f"Файл превышает лимит Bot API: {path.stat().st_size} > {MAX_BOT_UPLOAD_BYTES}"
+                    pieces, playable = prepare_upload_parts(
+                        path, path.parent / f"parts-{path.stem}", part_limit_bytes(as_owner=False, owner_premium=False)
                     )
+                    for index, piece in enumerate(pieces, start=1):
+                        _deliver_courier_part(
+                            token,
+                            delivery_task,
+                            piece,
+                            reply_to_message_id=delivery_reply_id if index == 1 else None,
+                            caption=None if len(pieces) == 1 else f"{path.name} · часть {index}/{len(pieces)}",
+                            as_video=playable,
+                            require_user=False,
+                        )
+            if parsed.download_url:
+                remove_job(job_directory(CACHE_DIR, f"llm-{task_id}"))
 
             archive_text = spoken_transcript
             photo_count = len(outgoing_photos)

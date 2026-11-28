@@ -272,8 +272,15 @@ def send_photo(
 
 
 def send_video(
-    token: str, task: dict[str, Any], path: Path, reply_to_message_id: int | None
+    token: str,
+    task: dict[str, Any],
+    path: Path,
+    reply_to_message_id: int | None,
+    caption: str | None = None,
 ) -> int:
+    extra = {"supports_streaming": "true"}
+    if caption:
+        extra["caption"] = caption[:1024]
     return _send_multipart(
         token,
         "sendVideo",
@@ -281,16 +288,28 @@ def send_video(
         path,
         task,
         reply_to_message_id,
-        extra_fields={"supports_streaming": "true"},
+        extra_fields=extra,
         timeout=300,
     )
 
 
 def send_document(
-    token: str, task: dict[str, Any], path: Path, reply_to_message_id: int | None
+    token: str,
+    task: dict[str, Any],
+    path: Path,
+    reply_to_message_id: int | None,
+    caption: str | None = None,
 ) -> int:
+    extra = {"caption": caption[:1024]} if caption else None
     return _send_multipart(
-        token, "sendDocument", "document", path, task, reply_to_message_id, timeout=900
+        token,
+        "sendDocument",
+        "document",
+        path,
+        task,
+        reply_to_message_id,
+        extra_fields=extra,
+        timeout=900,
     )
 
 
@@ -308,6 +327,23 @@ def send_animation(
     return _send_multipart(
         token, "sendAnimation", "animation", path, task, reply_to_message_id, timeout=120
     )
+
+
+def resolve_chat_id(token: str, ref: str) -> int:
+    """Resolve @username or a numeric id to the chat id Bot API can send to."""
+    value = ref.strip()
+    if value.lstrip("-").isdigit():
+        return int(value)
+    username = value if value.startswith("@") else f"@{value}"
+    request = urllib.request.Request(
+        _method_url(token, "getChat"),
+        data=urllib.parse.urlencode({"chat_id": username}).encode(),
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        payload = json.loads(response.read().decode())
+    if not payload.get("ok"):
+        raise RuntimeError(f"Telegram не нашёл {username}")
+    return int(payload["result"]["id"])
 
 
 def copy_current_message_to_group(token: str, task: dict[str, Any]) -> int:

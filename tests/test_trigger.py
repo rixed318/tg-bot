@@ -139,12 +139,69 @@ def test_spontaneous_trigger_failure_is_safe_skip(tmp_path: Path, monkeypatch) -
     decision = trigger.evaluate_trigger(
         {"chat_id": -100, "message_id": 9, "text": "обычный разговор"},
         tmp_path,
-        unanswered=[{"message_id": 9, "sender_name": "А", "text": "обычный разговор"}],
+        unanswered=[
+            {"message_id": 7, "sender_name": "А", "text": "первая реплика"},
+            {"message_id": 8, "sender_name": "Б", "text": "вторая реплика"},
+            {"message_id": 9, "sender_name": "А", "text": "обычный разговор"},
+        ],
         cooldown_seconds=0,
     )
     assert decision.should_reply is False
     assert decision.flag == "skip"
     assert "недоступен" in decision.reason
+
+
+def test_download_request_replies_without_classifier(tmp_path: Path, monkeypatch) -> None:
+    import tg_bot.trigger as trigger
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("classifier must not run for a direct download request")
+
+    monkeypatch.setattr(trigger, "run_llm_prompt", unexpected)
+    text = "скачай https://youtu.be/abcdefghijk и отправь от моего имени в группу"
+    decision = trigger.evaluate_trigger(
+        {"chat_id": -100, "message_id": 4, "sender_id": 7, "text": text},
+        tmp_path,
+        unanswered=[{"message_id": 4, "sender_id": 7, "text": text}],
+        cooldown_seconds=45,
+    )
+    assert decision.should_reply is True
+    assert decision.explicit is True
+    assert "скачать" in decision.reason
+
+
+def test_bare_video_link_stays_quiet(tmp_path: Path, monkeypatch) -> None:
+    import tg_bot.trigger as trigger
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("classifier must not run for one ordinary link")
+
+    monkeypatch.setattr(trigger, "run_llm_prompt", unexpected)
+    text = "смотри https://youtu.be/abcdefghijk"
+    decision = trigger.evaluate_trigger(
+        {"chat_id": -100, "message_id": 4, "sender_id": 7, "text": text},
+        tmp_path,
+        unanswered=[{"message_id": 4, "sender_id": 7, "text": text}],
+        cooldown_seconds=0,
+    )
+    assert decision.should_reply is False
+
+
+def test_single_spontaneous_message_never_calls_classifier(tmp_path: Path, monkeypatch) -> None:
+    import tg_bot.trigger as trigger
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("classifier must not run for a single ordinary message")
+
+    monkeypatch.setattr(trigger, "run_llm_prompt", unexpected)
+    decision = trigger.evaluate_trigger(
+        {"chat_id": -100, "message_id": 9, "text": "обычный разговор"},
+        tmp_path,
+        unanswered=[{"message_id": 9, "sender_name": "А", "text": "обычный разговор"}],
+        cooldown_seconds=0,
+    )
+    assert decision.should_reply is False
+    assert "1 из 3" in decision.reason
 
 
 def test_strip_meta_thoughts_removes_grok_progress_paragraphs() -> None:
