@@ -71,6 +71,7 @@ from tg_bot.telegram_api import (
     send_voice,
 )
 from tg_bot.progress import MediaProgressTracker, detect_media_intent
+from tg_bot.rich_text import split_telegram_html
 from tg_bot.transcribe import release_cached_model, transcribe_audio
 from tg_bot.trigger import (
     TriggerDecision,
@@ -796,37 +797,25 @@ def _send_rich_reply(
     *,
     reply_to_message_id: int | None,
 ) -> tuple[int, str]:
-    """Send a Rich HTML message via Telegram Premium userbot (if enabled) or Bot API."""
-    bot_settings = task.get("bot_settings") or {}
-    use_userbot = (
-        bot_settings.get("userbot_verified") == "1"
-        and bot_settings.get("use_userbot") in ("1", "true", "True")
+    """Send complete Rich HTML as the bot, safely split into balanced messages."""
+    chunks = split_telegram_html(html_text)
+    message_ids: list[int] = []
+    for index, chunk in enumerate(chunks):
+        mid = send_rich_html(
+            token,
+            task,
+            chunk,
+            reply_to_message_id=reply_to_message_id if index == 0 else None,
+        )
+        message_ids.append(mid)
+        record_bot_message(int(task["chat_id"]), mid, int(task.get("id") or 0))
+    LOGGER.info(
+        "Sent Bot API rich reply task=%s messages=%s chars=%s",
+        task["id"],
+        len(message_ids),
+        len(html_text),
     )
-    userbot_py = Path("/home/rus/.local/share/rixed-joke-userbot/venv/bin/python")
-    if use_userbot and userbot_py.is_file():
-        html_path = work_dir / f"rich_{task['id']}.html"
-        html_path.write_text(html_text, encoding="utf-8")
-        command = [
-            str(userbot_py),
-            str(Path(__file__).resolve().with_name("premium_transport.py")),
-            "--chat-id",
-            str(task["chat_id"]),
-            "--html-file",
-            str(html_path),
-        ]
-        if reply_to_message_id is not None and int(task["chat_id"]) < 0:
-            command.extend(["--reply-to", str(reply_to_message_id)])
-        try:
-            res = subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)
-            mid = int(res.stdout.strip().splitlines()[-1])
-            LOGGER.info("Sent Premium userbot rich reply task=%s msg_id=%s", task["id"], mid)
-            return mid, html_text
-        except Exception as exc:
-            LOGGER.warning("Userbot rich reply failed (%s), falling back to Bot API", exc)
-
-    mid = send_rich_html(token, task, html_text, reply_to_message_id=reply_to_message_id)
-    LOGGER.info("Sent Bot API rich reply task=%s msg_id=%s", task["id"], mid)
-    return mid, html_text
+    return message_ids[0], html_text
 
 
 def _send_large_document(task: dict[str, Any], path: Path, reply_to_message_id: int | None) -> int:

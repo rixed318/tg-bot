@@ -30,6 +30,16 @@ For near-100% likeness on Ruslan (or any character with >=2–5 minutes of clean
   menu shows “личный аккаунт не подключён” and refuses activation before that.
 - Rich HTML currently needs safe splitting instead of raw `[:4096]` truncation.
 
+### Bot-only mixed mode (selected 2026-11-28)
+- All visible replies are sent by the bot. The personal account never impersonates
+  the bot and never appears as the sender.
+- Bot API 9.4 allows the bot to use custom emoji in its own messages when the bot
+  owner has Telegram Premium; no Telethon user session is required for this.
+- Long Rich HTML is split into balanced <=3900-visible-character chunks rather
+  than truncated at 4096; formatting tags are closed/reopened per chunk.
+- Next large-file step: deploy the official local Bot API Server (up to 2 GB)
+  while preserving bot identity. A personal Premium transport is not used.
+
 ### Full Account Mode (Sending All Replies as User Account)
 To switch the bot completely to the user's Telegram Premium account:
 1. Authorize and verify a real user Telethon session using the already configured

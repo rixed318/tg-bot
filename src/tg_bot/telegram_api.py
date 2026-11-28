@@ -123,7 +123,7 @@ def send_rich_html(
     """Send a Telegram Rich HTML message via Bot API sendMessage."""
     params: dict[str, Any] = {
         "chat_id": task["chat_id"],
-        "text": html_text[:4096],
+        "text": html_text,
         "parse_mode": "HTML",
     }
     if reply_to_message_id is not None:

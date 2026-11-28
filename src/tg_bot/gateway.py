@@ -108,18 +108,11 @@ def _build_main_panel() -> tuple[str, InlineKeyboardMarkup]:
     avatar_on = settings.get("avatar_enabled", "1") == "1"
     speech_display = settings.get("speech_display", "quality")
     funny_on = speech_display == "funny"
-    userbot_verified = settings.get("userbot_verified") == "1"
-    userbot_on = userbot_verified and settings.get("use_userbot") == "1"
 
     status_line = "🔇 На паузе (только слушает)" if muted else "🔊 Активен (отвечает в чате)"
     fmt_line = "🎬 Кружочки-аватары" if avatar_on else "🎙 Только голосовые (ГС)"
     display_line = "🤪 Ржачный" if funny_on else "✨ Обычный (качественный)"
-    if userbot_on:
-        account_line = "⭐ Личный Telegram-аккаунт"
-    elif userbot_verified:
-        account_line = "🤖 Bot API"
-    else:
-        account_line = "🤖 Bot API (личный аккаунт не подключён)"
+    account_line = "🤖 Бот + Premium-функции владельца"
 
     text = (
         "⚙️ <b>Панель управления ботом</b>\n\n"
@@ -144,20 +137,10 @@ def _build_main_panel() -> tuple[str, InlineKeyboardMarkup]:
         text="🎭 Отображение речи: Ржачный" if funny_on else "🎭 Отображение речи: Обычный",
         callback_data=f"cmd:speech_display:{'quality' if funny_on else 'funny'}",
     )
-    userbot_btn = InlineKeyboardButton(
-        text=(
-            "⭐ Отправка: Личный аккаунт"
-            if userbot_on
-            else "🤖 Отправка: Bot API"
-            if userbot_verified
-            else "🔒 Личный аккаунт не подключён"
-        ),
-        callback_data=f"cmd:userbot:{'0' if userbot_on else '1'}",
-    )
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [mute_btn, fmt_btn],
-            [display_btn, userbot_btn],
+            [display_btn],
             [
                 InlineKeyboardButton(text="🎙 Голос", callback_data="cmd:menu:voice"),
                 InlineKeyboardButton(text="🧠 Поведение", callback_data="cmd:menu:persona"),
@@ -326,22 +309,6 @@ async def main() -> None:
             mode = "funny" if parts[2] == "funny" else "quality"
             set_bot_setting("speech_display", mode)
             await callback.answer("Отображение речи: Ржачный" if mode == "funny" else "Отображение речи: Обычный")
-        elif action == "userbot" and len(parts) > 2:
-            enabled = parts[2] == "1"
-            if enabled and get_bot_settings().get("userbot_verified") != "1":
-                set_bot_setting("use_userbot", "0")
-                await callback.answer(
-                    "Сначала нужно авторизовать и проверить личную Telethon-сессию. Сейчас подключён только бот.",
-                    show_alert=True,
-                )
-                text, kb = _build_main_panel()
-                try:
-                    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
-                except Exception:
-                    pass
-                return
-            set_bot_setting("use_userbot", "1" if enabled else "0")
-            await callback.answer("Отправка: личный аккаунт" if enabled else "Отправка: Bot API")
         elif action == "delmsg":
             await callback.answer()
             if callback.message:
