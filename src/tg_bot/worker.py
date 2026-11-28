@@ -1148,6 +1148,7 @@ def _execute_pending_image_search_job(
             work_dir=work_dir,
             reply_to_message_id=int(task["message_id"]),
             send_html_fn=send_rich_html,
+            board_callback=lambda msg: STATUS_BOARD.update_job(token, chat_id, job_key, msg),
         )
         summary = f"Отправил {len(photos)} фото."
         if pending.also_make_sticker or pending.also_make_emoji:
@@ -1235,6 +1236,7 @@ def _execute_courier_job(
             max_filesize=max_filesize_arg(shutil.disk_usage(job).free),
             timeout_seconds=3 * 3600,
             prefer_mp4=not as_document,
+            progress_callback=lambda msg: STATUS_BOARD.update_job(token, chat_id_key, job_key, msg),
         )
         if not files:
             raise RuntimeError("Загрузчик не вернул файл")

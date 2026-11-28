@@ -416,6 +416,7 @@ def download_public_media(
     max_filesize: str = "4G",
     timeout_seconds: int = 1200,
     prefer_mp4: bool = True,
+    progress_callback: Callable[[str], None] | None = None,
 ) -> tuple[Path, ...]:
     validate_download_url(url)
     target = work_dir / "downloads"
@@ -430,18 +431,64 @@ def download_public_media(
             max_filesize,
             *(["--proxy", proxy_url] if proxy_url else []),
             *(["--merge-output-format", "mp4", "--remux-video", "mp4"] if prefer_mp4 else []),
+            *(
+                [
+                    "--newline",
+                    "--progress-template",
+                    "download:YTDLP_PROG %(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+                ]
+                if progress_callback is not None
+                else []
+            ),
             "--paths",
             str(target),
             "--print",
             "after_move:filepath",
             url,
         ]
-        result = subprocess.run(
-            command, check=True, capture_output=True, text=True, timeout=timeout_seconds
-        )
+        if progress_callback is None:
+            result = subprocess.run(
+                command, check=True, capture_output=True, text=True, timeout=timeout_seconds
+            )
+            stdout_lines = result.stdout.splitlines()
+        else:
+            proc = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            stdout_lines = []
+            deadline = time.monotonic() + timeout_seconds
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                if time.monotonic() > deadline:
+                    proc.kill()
+                    raise subprocess.TimeoutExpired(command, timeout_seconds)
+                stripped = raw_line.strip()
+                if stripped.startswith("YTDLP_PROG "):
+                    parts = [p.strip() for p in stripped[11:].split("|")]
+                    pct = parts[0] if len(parts) > 0 else ""
+                    spd = parts[1] if len(parts) > 1 else ""
+                    eta = parts[2] if len(parts) > 2 else ""
+                    if pct and pct != "NA":
+                        detail = f"📥 {pct}"
+                        if spd and spd != "NA":
+                            detail += f" · {spd}"
+                        if eta and eta != "NA":
+                            detail += f" · ETA {eta}"
+                        progress_callback(detail)
+                    continue
+                stdout_lines.append(stripped)
+            stderr_out = proc.stderr.read() if proc.stderr is not None else ""
+            ret = proc.wait()
+            if ret != 0:
+                raise subprocess.CalledProcessError(
+                    ret, command, output="\n".join(stdout_lines), stderr=stderr_out
+                )
     paths = tuple(
         Path(line.strip()).resolve()
-        for line in result.stdout.splitlines()
+        for line in stdout_lines
         if line.strip() and Path(line.strip()).is_file()
     )
     if not paths or any(not path.is_relative_to(target.resolve()) for path in paths):

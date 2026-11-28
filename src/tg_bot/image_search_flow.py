@@ -80,13 +80,15 @@ def is_negative_reply(text: str) -> bool:
     return bool(_NEGATIVE_RE.match(text or ""))
 
 
-def render_image_progress(stage: str, done: int, total: int) -> str:
+def render_image_progress(stage: str, done: int, total: int, *, html_mode: bool = True) -> str:
     safe_total = max(1, total)
     clamped_done = max(0, min(done, safe_total))
     pct = int(round((clamped_done / safe_total) * 100))
     filled = int(round((clamped_done / safe_total) * 10))
     bar = "█" * filled + "░" * (10 - filled)
-    return f"{stage}\n<code>[{bar}] {pct}% ({clamped_done}/{safe_total})</code>"
+    if html_mode:
+        return f"{stage}\n<code>[{bar}] {pct}% ({clamped_done}/{safe_total})</code>"
+    return f"{stage} [{bar}] {pct}% ({clamped_done}/{safe_total})"
 
 
 def run_image_search_delivery(
@@ -99,14 +101,18 @@ def run_image_search_delivery(
     work_dir: Path,
     reply_to_message_id: int | None,
     send_html_fn: Any,
+    board_callback: Any = None,
 ) -> tuple[Path, ...]:
-    """Download up to `count` images with a self-deleting progress bar and send in albums of 10."""
+    """Download up to `count` images with a live progress bar and send in albums of 10."""
     chat_id = int(task["chat_id"])
     progress_msg_id: int | None = None
     last_edit = 0.0
 
     def _update_progress(stage: str, done: int, total: int, *, force: bool = False) -> None:
         nonlocal last_edit
+        if board_callback is not None:
+            board_callback(render_image_progress(stage, done, total, html_mode=False))
+            return
         if progress_msg_id is None:
             return
         now = time.monotonic()
@@ -116,23 +122,26 @@ def run_image_search_delivery(
         edit_message_text(token, chat_id, progress_msg_id, render_image_progress(stage, done, total))
 
     try:
-        progress_msg_id = send_html_fn(
-            token,
-            task,
-            render_image_progress("🔎 Ищу и скачиваю фото...", 0, count),
-            reply_to_message_id,
-        )
+        if board_callback is not None:
+            board_callback(render_image_progress("🔎 Ищу и скачиваю фото", 0, count, html_mode=False))
+        else:
+            progress_msg_id = send_html_fn(
+                token,
+                task,
+                render_image_progress("🔎 Ищу и скачиваю фото...", 0, count),
+                reply_to_message_id,
+            )
         photos = search_and_download_images(
             query,
             work_dir,
             count=count,
             pinterest_only=pinterest_only,
-            progress_callback=lambda d, t: _update_progress("🔎 Ищу и скачиваю фото...", d, t),
+            progress_callback=lambda d, t: _update_progress("🔎 Скачано фото", d, t),
         )
         if not photos:
             raise RuntimeError("Не нашёл подходящих картинок по этому запросу.")
         total = len(photos)
-        _update_progress("📤 Отправляю фото в чат...", 0, total, force=True)
+        _update_progress("📤 Отправляю альбомы", 0, total, force=True)
         for start in range(0, total, 10):
             batch = photos[start : start + 10]
             send_photo_album(
@@ -141,7 +150,7 @@ def run_image_search_delivery(
                 batch,
                 reply_to_message_id if start == 0 else None,
             )
-            _update_progress("📤 Отправляю фото в чат...", min(total, start + len(batch)), total, force=True)
+            _update_progress("📤 Отправлено фото", min(total, start + len(batch)), total, force=True)
             if start + 10 < total:
                 time.sleep(0.6)
         return photos
