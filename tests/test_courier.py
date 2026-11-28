@@ -164,3 +164,11 @@ def test_group_target_uses_the_configured_chat() -> None:
     assert target_chat_id(request, {"chat_id": 5, "configured_group_id": -1003800116774}, None) == (
         -1003800116774
     )
+
+
+def test_request_from_messages_does_not_steal_old_url_for_meme_photo_request() -> None:
+    task = {"sender_id": 10, "text": "Сам из интернета скачай мемные фото и выполни требование"}
+    unanswered = [
+        {"sender_id": 10, "text": "Скачай https://www.youtube.com/watch?v=59i2rvz1P4E"},
+    ]
+    assert request_from_messages(task, unanswered) is None

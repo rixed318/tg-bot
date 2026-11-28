@@ -409,6 +409,62 @@ def _vps_socks_proxy(*, enabled: bool = True) -> Iterator[str | None]:
                 proc.kill()
 
 
+def _run_yt_dlp(
+    command: list[str],
+    target: Path,
+    timeout_seconds: int,
+    progress_callback: Callable[[str], None] | None,
+) -> tuple[Path, ...]:
+    if progress_callback is None:
+        result = subprocess.run(
+            command, check=True, capture_output=True, text=True, timeout=timeout_seconds
+        )
+        stdout_lines = result.stdout.splitlines()
+    else:
+        proc = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        stdout_lines = []
+        deadline = time.monotonic() + timeout_seconds
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            if time.monotonic() > deadline:
+                proc.kill()
+                raise subprocess.TimeoutExpired(command, timeout_seconds)
+            stripped = raw_line.strip()
+            if stripped.startswith("YTDLP_PROG "):
+                parts = [p.strip() for p in stripped[11:].split("|")]
+                pct = parts[0] if len(parts) > 0 else ""
+                spd = parts[1] if len(parts) > 1 else ""
+                eta = parts[2] if len(parts) > 2 else ""
+                if pct and pct != "NA":
+                    detail = f"📥 {pct}"
+                    if spd and spd != "NA":
+                        detail += f" · {spd}"
+                    if eta and eta != "NA":
+                        detail += f" · ETA {eta}"
+                    progress_callback(detail)
+                continue
+            stdout_lines.append(stripped)
+        stderr_out = proc.stderr.read() if proc.stderr is not None else ""
+        ret = proc.wait()
+        if ret != 0:
+            raise subprocess.CalledProcessError(
+                ret, command, output="\n".join(stdout_lines), stderr=stderr_out
+            )
+    paths = tuple(
+        Path(line.strip()).resolve()
+        for line in stdout_lines
+        if line.strip() and Path(line.strip()).is_file()
+    )
+    if not paths or any(not path.is_relative_to(target.resolve()) for path in paths):
+        raise RuntimeError("Загрузчик не вернул безопасный файл")
+    return paths
+
+
 def download_public_media(
     url: str,
     work_dir: Path,
@@ -422,8 +478,9 @@ def download_public_media(
     target = work_dir / "downloads"
     target.mkdir(mode=0o700, exist_ok=True)
     yt_dlp = str(YT_DLP_BIN if YT_DLP_BIN.is_file() else "yt-dlp")
-    with _vps_socks_proxy() as proxy_url:
-        command = [
+
+    def _build_cmd(proxy_url: str | None) -> list[str]:
+        return [
             yt_dlp,
             "--no-playlist",
             "--restrict-filenames",
@@ -446,54 +503,22 @@ def download_public_media(
             "after_move:filepath",
             url,
         ]
-        if progress_callback is None:
-            result = subprocess.run(
-                command, check=True, capture_output=True, text=True, timeout=timeout_seconds
+
+    with _vps_socks_proxy() as proxy_url:
+        try:
+            return _run_yt_dlp(
+                _build_cmd(proxy_url), target, timeout_seconds, progress_callback
             )
-            stdout_lines = result.stdout.splitlines()
-        else:
-            proc = subprocess.Popen(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+        except subprocess.CalledProcessError as exc:
+            if not proxy_url:
+                raise
+            LOGGER.warning(
+                "yt-dlp via VPS proxy failed (%s); retrying direct connection",
+                (exc.stderr or str(exc)).strip().splitlines()[-1][:200],
             )
-            stdout_lines = []
-            deadline = time.monotonic() + timeout_seconds
-            assert proc.stdout is not None
-            for raw_line in proc.stdout:
-                if time.monotonic() > deadline:
-                    proc.kill()
-                    raise subprocess.TimeoutExpired(command, timeout_seconds)
-                stripped = raw_line.strip()
-                if stripped.startswith("YTDLP_PROG "):
-                    parts = [p.strip() for p in stripped[11:].split("|")]
-                    pct = parts[0] if len(parts) > 0 else ""
-                    spd = parts[1] if len(parts) > 1 else ""
-                    eta = parts[2] if len(parts) > 2 else ""
-                    if pct and pct != "NA":
-                        detail = f"📥 {pct}"
-                        if spd and spd != "NA":
-                            detail += f" · {spd}"
-                        if eta and eta != "NA":
-                            detail += f" · ETA {eta}"
-                        progress_callback(detail)
-                    continue
-                stdout_lines.append(stripped)
-            stderr_out = proc.stderr.read() if proc.stderr is not None else ""
-            ret = proc.wait()
-            if ret != 0:
-                raise subprocess.CalledProcessError(
-                    ret, command, output="\n".join(stdout_lines), stderr=stderr_out
-                )
-    paths = tuple(
-        Path(line.strip()).resolve()
-        for line in stdout_lines
-        if line.strip() and Path(line.strip()).is_file()
-    )
-    if not paths or any(not path.is_relative_to(target.resolve()) for path in paths):
-        raise RuntimeError("Загрузчик не вернул безопасный файл")
-    return paths
+            if progress_callback is not None:
+                progress_callback("📥 переключаюсь на прямое соединение...")
+    return _run_yt_dlp(_build_cmd(None), target, timeout_seconds, progress_callback)
 
 
 def _detect_image_suffix(data: bytes) -> str | None:

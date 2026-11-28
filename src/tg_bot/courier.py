@@ -131,6 +131,12 @@ def parse_courier_request(text: str) -> CourierRequest | None:
     )
 
 
+_IMAGE_OR_PACK_RE = re.compile(
+    r"\b(?:фот(?:о|ки|ок|очек)|картин(?:ку|ки|ок)|мем(?:ы|ов|ные|ных)?|стикер\w*|эмод[зж]и\w*)\b",
+    re.IGNORECASE,
+)
+
+
 def request_from_messages(
     task: dict[str, Any], unanswered: list[dict[str, Any]]
 ) -> CourierRequest | None:
@@ -151,10 +157,12 @@ def request_from_messages(
     if not window:
         return None
     newest = window[-1]
+    newest_has_url = _URL_RE.search(newest) is not None
+    if not newest_has_url and _IMAGE_OR_PACK_RE.search(newest):
+        return None
     request = parse_courier_request("\n".join(window))
     if request is None:
         return None
-    newest_has_url = _URL_RE.search(newest) is not None
     newest_has_verb = (
         _DOWNLOAD_VERB_RE.search(newest) is not None or _SEND_VERB_RE.search(newest) is not None
     )
