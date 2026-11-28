@@ -1067,9 +1067,19 @@ async def main() -> None:
         if is_group and is_muted():
             return
 
-        # Collect complete sticker/custom-emoji packs (up to 100 media items)
+        # Collect complete sticker/custom-emoji packs (up to 120/200 media items)
         # before asking once for every >3 second video's individual range.
-        pack_requested = is_pack_request(visible_text)
+        # Do not intercept when the user asks the bot to search/download photos from the web.
+        wants_web_fetch = bool(
+            re.search(
+                r"\b(?:скач\w*|найд\w*|поищ\w*|пинтерест\w*|pinterest|интернет\w*)\b",
+                visible_text or "",
+                re.IGNORECASE,
+            )
+        )
+        pack_requested = is_pack_request(visible_text) and not (
+            wants_web_fetch and not photo_file_id
+        )
         active_pack = get_active_media_pack_batch(message.chat.id, message.from_user.id)
         if pack_requested:
             pack_kind = pack_kind_from_text(visible_text)
