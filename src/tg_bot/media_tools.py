@@ -14,7 +14,7 @@ import shutil
 import socket
 import subprocess
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import quote, urlsplit
 
 from tg_bot.config import (
@@ -139,7 +139,7 @@ def _parse_image_search_spec(raw: str) -> tuple[str, int, bool]:
     for part in parts:
         lowered = part.lower()
         if part.isdigit():
-            count = max(1, min(10, int(part)))
+            count = max(1, min(1000, int(part)))
         elif lowered in {"pinterest", "пинтерест", "site:pinterest.com"}:
             pinterest = True
         else:
@@ -463,61 +463,81 @@ def search_and_download_images(
     count: int = 5,
     *,
     pinterest_only: bool = False,
+    progress_callback: Callable[[int, int], None] | None = None,
 ) -> tuple[Path, ...]:
     """Search public web/Pinterest images via VPS tunnel and save valid photos to outbox."""
-    clamped = max(1, min(10, int(count)))
+    clamped = max(1, min(1000, int(count)))
     search_query = query.strip()
     if pinterest_only and "site:pinterest" not in search_query.lower():
         search_query = f"{search_query} site:pinterest.com"
     outbox = work_dir / "outbox"
     outbox.mkdir(parents=True, exist_ok=True)
-    search_url = (
-        f"https://www.bing.com/images/async?q={quote(search_query)}"
-        f"&first=1&count={max(20, clamped * 3)}&adlt=moderate"
-    )
     ua = (
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     )
     saved: list[Path] = []
+    seen: set[str] = set()
+    page_size = 35
+    empty_pages = 0
+    max_pages = max(3, min(50, (clamped // 15) + 4))
     with _vps_socks_proxy() as proxy_url:
         curl_base = ["curl", "-fsSL", "--max-time", "15", "-A", ua]
         if proxy_url:
             curl_base.extend(["--proxy", proxy_url])
-        html_proc = subprocess.run(
-            [*curl_base, search_url],
-            capture_output=True,
-            text=True,
-            timeout=25,
-        )
-        if html_proc.returncode != 0 or not html_proc.stdout:
-            raise RuntimeError("Не удалось выполнить поиск картинок")
-        raw_urls = re.findall(r"murl&quot;:&quot;(https?://[^&]+?)&quot;", html_proc.stdout)
-        seen: set[str] = set()
-        for raw in raw_urls:
+        for page in range(max_pages):
             if len(saved) >= clamped:
                 break
-            candidate = html_lib.unescape(raw).strip()
-            if candidate in seen:
-                continue
-            seen.add(candidate)
-            try:
-                validate_download_url(candidate)
-            except Exception:
-                continue
-            dl = subprocess.run(
-                [*curl_base, "--max-filesize", str(MAX_PHOTO_BYTES), candidate],
-                capture_output=True,
-                timeout=20,
+            first = 1 + page * page_size
+            search_url = (
+                f"https://www.bing.com/images/async?q={quote(search_query)}"
+                f"&first={first}&count={page_size}&adlt=moderate"
             )
-            if dl.returncode != 0 or len(dl.stdout) < 1024 or len(dl.stdout) > MAX_PHOTO_BYTES:
-                continue
-            suffix = _detect_image_suffix(dl.stdout)
-            if not suffix:
-                continue
-            out_path = outbox / f"search_{len(saved) + 1:02d}{suffix}"
-            out_path.write_bytes(dl.stdout)
-            saved.append(out_path)
+            html_proc = subprocess.run(
+                [*curl_base, search_url],
+                capture_output=True,
+                text=True,
+                timeout=25,
+            )
+            if html_proc.returncode != 0 or not html_proc.stdout:
+                if page == 0:
+                    raise RuntimeError("Не удалось выполнить поиск картинок")
+                break
+            raw_urls = re.findall(r"murl&quot;:&quot;(https?://[^&]+?)&quot;", html_proc.stdout)
+            new_on_page = 0
+            for raw in raw_urls:
+                if len(saved) >= clamped:
+                    break
+                candidate = html_lib.unescape(raw).strip()
+                if candidate in seen:
+                    continue
+                seen.add(candidate)
+                new_on_page += 1
+                try:
+                    validate_download_url(candidate)
+                except Exception:
+                    continue
+                dl = subprocess.run(
+                    [*curl_base, "--max-filesize", str(MAX_PHOTO_BYTES), candidate],
+                    capture_output=True,
+                    timeout=20,
+                )
+                if dl.returncode != 0 or len(dl.stdout) < 1024 or len(dl.stdout) > MAX_PHOTO_BYTES:
+                    continue
+                suffix = _detect_image_suffix(dl.stdout)
+                if not suffix:
+                    continue
+                out_path = outbox / f"search_{len(saved) + 1:04d}{suffix}"
+                out_path.write_bytes(dl.stdout)
+                saved.append(out_path)
+                if progress_callback is not None:
+                    progress_callback(len(saved), clamped)
+            if new_on_page == 0:
+                empty_pages += 1
+                if empty_pages >= 2:
+                    break
+            else:
+                empty_pages = 0
     return tuple(saved)
 
 

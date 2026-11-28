@@ -488,3 +488,99 @@ def delete_message(token: str, chat_id: int | str, message_id: int) -> bool:
         return bool(payload.get("ok"))
     except Exception:
         return False
+
+
+def edit_message_text(
+    token: str, chat_id: int | str, message_id: int, html_text: str
+) -> bool:
+    """Edit an existing Telegram HTML message; returns False on harmless/API errors."""
+    try:
+        request = urllib.request.Request(
+            _method_url(token, "editMessageText"),
+            data=urllib.parse.urlencode(
+                {
+                    "chat_id": str(chat_id),
+                    "message_id": str(message_id),
+                    "text": html_text,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": "true",
+                }
+            ).encode(),
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        return bool(payload.get("ok"))
+    except Exception:
+        return False
+
+
+def send_photo_album(
+    token: str,
+    task: dict[str, Any],
+    photo_paths: list[Path] | tuple[Path, ...],
+    reply_to_message_id: int | None = None,
+) -> list[int]:
+    """Send photos in Telegram albums of up to 10 items, falling back per-photo on error."""
+    sent_ids: list[int] = []
+    chat_id = int(task["chat_id"])
+    thread_id = task.get("thread_id")
+    for start in range(0, len(photo_paths), 10):
+        batch = list(photo_paths[start : start + 10])
+        if len(batch) == 1:
+            sent_ids.append(
+                send_photo(
+                    token,
+                    task,
+                    batch[0],
+                    reply_to_message_id if start == 0 else None,
+                )
+            )
+            continue
+        media_spec = [{"type": "photo", "media": f"attach://p{i}"} for i in range(len(batch))]
+        data: dict[str, str] = {
+            "chat_id": str(chat_id),
+            "media": json.dumps(media_spec, ensure_ascii=False),
+        }
+        if thread_id is not None:
+            data["message_thread_id"] = str(thread_id)
+        if start == 0 and reply_to_message_id is not None:
+            data["reply_to_message_id"] = str(reply_to_message_id)
+        opened = []
+        try:
+            files = {}
+            for i, path in enumerate(batch):
+                ctype = mimetypes.guess_type(path.name)[0] or "image/jpeg"
+                fh = path.open("rb")
+                opened.append(fh)
+                files[f"p{i}"] = (path.name, fh, ctype)
+            resp = requests.post(
+                _method_url(token, "sendMediaGroup"),
+                data=data,
+                files=files,
+                timeout=(30, 120),
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            if not payload.get("ok"):
+                raise RuntimeError(f"sendMediaGroup failed: {payload}")
+            for msg in payload.get("result") or []:
+                mid = int(msg["message_id"])
+                sent_ids.append(mid)
+                record_bot_message(chat_id, mid, int(task.get("id") or 0))
+        except Exception:
+            for j, path in enumerate(batch):
+                try:
+                    sent_ids.append(
+                        send_photo(
+                            token,
+                            task,
+                            path,
+                            reply_to_message_id if start == 0 and j == 0 else None,
+                        )
+                    )
+                except Exception:
+                    continue
+        finally:
+            for fh in opened:
+                fh.close()
+    return sent_ids

@@ -52,6 +52,16 @@ from tg_bot.drive_sync import (
     sync_all_text_contexts_in_background,
     write_local_full_context,
 )
+from tg_bot.image_search_flow import (
+    CONFIRM_THRESHOLD,
+    PendingImageSearch,
+    clear_pending_image_search,
+    is_affirmative_reply,
+    is_negative_reply,
+    load_pending_image_search,
+    run_image_search_delivery,
+    save_pending_image_search,
+)
 from tg_bot.llm_client import run_llm_prompt
 from tg_bot.media_tools import (
     download_public_media,
@@ -63,7 +73,6 @@ from tg_bot.media_tools import (
     run_montage,
     run_sticker_or_gif,
     save_chat_video,
-    search_and_download_images,
 )
 from tg_bot.singing_cover import (
     build_singing_cover,
@@ -80,6 +89,7 @@ from tg_bot.telegram_api import (
     send_chat_action,
     send_document,
     send_photo,
+    send_photo_album,
     send_rich_html,
     send_sticker,
     send_video,
@@ -1065,6 +1075,47 @@ def _finish_courier(
     )
 
 
+def _handle_pending_image_search(
+    token: str,
+    task: dict[str, Any],
+    work_dir: Path,
+    claimed_ids: list[str],
+) -> bool:
+    chat_id = int(task["chat_id"])
+    sender_id = int(task.get("sender_id") or 0)
+    pending = load_pending_image_search(chat_id, sender_id)
+    if pending is None:
+        return False
+    text = str(task.get("text") or "")
+    if is_negative_reply(text):
+        clear_pending_image_search(chat_id, sender_id)
+        delete_message(token, chat_id, pending.question_message_id)
+        send_rich_html(token, task, "Окей, отменил.", int(task["message_id"]))
+        _finish_courier(claimed_ids, task, "Окей, отменил.", "отмена массовой отправки фото")
+        return True
+    if not is_affirmative_reply(text):
+        return False
+    clear_pending_image_search(chat_id, sender_id)
+    delete_message(token, chat_id, pending.question_message_id)
+    try:
+        photos = run_image_search_delivery(
+            token,
+            task,
+            query=pending.query,
+            count=pending.count,
+            pinterest_only=pending.pinterest_only,
+            work_dir=work_dir,
+            reply_to_message_id=int(task["message_id"]),
+            send_html_fn=send_rich_html,
+        )
+        summary = f"Отправил {len(photos)} фото."
+    except Exception as exc:
+        summary = f"Не получилось отправить фото: {exc}"
+        send_rich_html(token, task, summary, int(task["message_id"]))
+    _finish_courier(claimed_ids, task, summary, "подтверждённая массовая отправка фото")
+    return True
+
+
 def _handle_courier_request(
     token: str,
     task: dict[str, Any],
@@ -1316,6 +1367,10 @@ def process_one(token: str) -> bool:
                 _schedule_drive_sync()
                 return True
 
+            if _handle_pending_image_search(token, task, work_dir, claimed_ids):
+                _schedule_drive_sync()
+                return True
+
             # 3. Trigger evaluation: model reads every message and sets its own reply/skip flag
             decision = evaluate_trigger(task, work_dir, unanswered=unanswered)
             LOGGER.info(
@@ -1468,17 +1523,41 @@ def process_one(token: str) -> bool:
                 except Exception as exc:
                     LOGGER.warning("Image generation failed for task %s: %s", task_id, exc)
 
-            searched_photos: tuple[Path, ...] = ()
+            pending_image_question_asked = False
             if parsed.image_search_query:
-                try:
-                    searched_photos = search_and_download_images(
-                        parsed.image_search_query,
-                        work_dir,
-                        count=parsed.image_search_count,
-                        pinterest_only=parsed.image_search_pinterest,
+                if parsed.image_search_count >= CONFIRM_THRESHOLD:
+                    q_mid = send_rich_html(
+                        token,
+                        task,
+                        f"Реально? Найти и отправить {parsed.image_search_count} фото?",
+                        int(task["message_id"]),
                     )
-                except Exception as exc:
-                    LOGGER.warning("Image search failed for task %s: %s", task_id, exc)
+                    save_pending_image_search(
+                        PendingImageSearch(
+                            chat_id=chat_id,
+                            sender_id=int(task.get("sender_id") or 0),
+                            query=parsed.image_search_query,
+                            count=parsed.image_search_count,
+                            pinterest_only=parsed.image_search_pinterest,
+                            question_message_id=q_mid,
+                            created_at=time.time(),
+                        )
+                    )
+                    pending_image_question_asked = True
+                else:
+                    try:
+                        run_image_search_delivery(
+                            token,
+                            task,
+                            query=parsed.image_search_query,
+                            count=parsed.image_search_count,
+                            pinterest_only=parsed.image_search_pinterest,
+                            work_dir=work_dir,
+                            reply_to_message_id=int(task["message_id"]),
+                            send_html_fn=send_rich_html,
+                        )
+                    except Exception as exc:
+                        LOGGER.warning("Image search failed for task %s: %s", task_id, exc)
 
             if parsed.download_url:
                 download_dir = job_directory(CACHE_DIR, f"llm-{task_id}")
@@ -1660,6 +1739,16 @@ def process_one(token: str) -> bool:
                     mark_responses_deleted(chat_id, count=1)
                     _schedule_drive_sync(force=True)
 
+            if pending_image_question_asked:
+                _finish_courier(
+                    claimed_ids,
+                    task,
+                    f"Реально? Найти и отправить {parsed.image_search_count} фото?",
+                    "запрос подтверждения массовой отправки фото",
+                )
+                _schedule_drive_sync()
+                return True
+
             # 6. Deliver exclusively as a Telegram VOICE message (+ optional requested media attachments)
             progress.set_stage("deliver")
             anchor_msg_id = (
@@ -1687,9 +1776,9 @@ def process_one(token: str) -> bool:
                 )
 
             outgoing_photos = (
-                (*parsed.photos, *searched_photos, generated_photo)
+                (*parsed.photos, generated_photo)
                 if generated_photo is not None
-                else (*parsed.photos, *searched_photos)
+                else parsed.photos
             )
             for p in outgoing_photos:
                 if p.suffix.lower() == ".webp" or "sticker" in p.name.lower():
