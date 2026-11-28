@@ -199,16 +199,35 @@ async def is_admin(message: Message, bot: Bot) -> bool:
     return member.status in {ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR}
 
 
+async def _get_chat_member_status(bot: Bot, chat_id: int, user_id: int) -> str:
+    try:
+        member = await bot.get_chat_member(chat_id, user_id)
+        raw = getattr(member.status, "value", member.status)
+        return str(raw).lower()
+    except Exception:
+        url = bot.session.api.api_url(bot.token, "getChatMember")
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                url,
+                data={"chat_id": str(chat_id), "user_id": str(user_id)},
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                payload = await resp.json(content_type=None)
+        if not payload.get("ok"):
+            return ""
+        return str((payload.get("result") or {}).get("status") or "").lower()
+
+
 async def is_configured_group_member(bot: Bot, user_id: int) -> bool:
     configured = get_group()
     if not configured:
         return False
-    member = await bot.get_chat_member(configured[0], user_id)
-    return member.status in {
-        ChatMemberStatus.MEMBER,
-        ChatMemberStatus.ADMINISTRATOR,
-        ChatMemberStatus.CREATOR,
-        ChatMemberStatus.RESTRICTED,
+    status = await _get_chat_member_status(bot, configured[0], user_id)
+    return status in {
+        ChatMemberStatus.MEMBER.value,
+        ChatMemberStatus.ADMINISTRATOR.value,
+        ChatMemberStatus.CREATOR.value,
+        ChatMemberStatus.RESTRICTED.value,
     }
 
 
@@ -216,8 +235,8 @@ async def is_configured_group_admin(bot: Bot, user_id: int) -> bool:
     configured = get_group()
     if not configured:
         return False
-    member = await bot.get_chat_member(configured[0], user_id)
-    return member.status in {ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR}
+    status = await _get_chat_member_status(bot, configured[0], user_id)
+    return status in {ChatMemberStatus.ADMINISTRATOR.value, ChatMemberStatus.CREATOR.value}
 
 
 def _extract_attachment(message: Message) -> tuple[str | None, str | None]:

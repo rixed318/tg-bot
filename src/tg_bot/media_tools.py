@@ -553,8 +553,12 @@ def search_and_download_images(
     saved: list[Path] = []
     seen: set[str] = set()
     page_size = 35
-    empty_pages = 0
-    max_pages = max(5, min(60, (clamped // 10) + 6))
+    query_variants = [search_query]
+    if clamped > 35:
+        for suffix in ("картинки", "мемы", "подборка", "приколы", "арт", "фото", "memes", "funny"):
+            if suffix.lower() not in search_query.lower():
+                query_variants.append(f"{search_query} {suffix}")
+    max_pages_per_variant = max(4, min(15, (clamped // 20) + 3))
     with _vps_socks_proxy(force=True) as proxy_url:
         curl_base = ["curl", "-fsSL", "--max-time", "15", "-A", ua]
         if proxy_url:
@@ -573,28 +577,10 @@ def search_and_download_images(
                 return None
             return suffix, dl.stdout
 
-        from concurrent.futures import ThreadPoolExecutor
-
-        for page in range(max_pages):
-            if len(saved) >= clamped:
-                break
-            first = 1 + page * page_size
-            search_url = (
-                f"https://www.bing.com/images/async?q={quote(search_query)}"
-                f"&first={first}&count={page_size}&adlt=moderate"
-            )
-            html_proc = subprocess.run(
-                [*curl_base, search_url],
-                capture_output=True,
-                text=True,
-                timeout=25,
-            )
-            if html_proc.returncode != 0 or not html_proc.stdout:
-                if page == 0:
-                    raise RuntimeError("Не удалось выполнить поиск картинок")
-                break
-            raw_urls = re.findall(r"murl&quot;:&quot;(https?://[^&]+?)&quot;", html_proc.stdout)
-            candidates: list[str] = []
+        def _extract_candidates(html_text: str) -> list[str]:
+            found: list[str] = []
+            raw_urls = re.findall(r"murl&quot;:&quot;((?:(?!&quot;).)+?)&quot;", html_text)
+            raw_urls.extend(re.findall(r'"murl":"(https?://[^"]+)"', html_text))
             for raw in raw_urls:
                 candidate = html_lib.unescape(raw).strip()
                 if candidate in seen:
@@ -604,25 +590,53 @@ def search_and_download_images(
                     validate_download_url(candidate)
                 except Exception:
                     continue
-                candidates.append(candidate)
-            if not candidates:
-                empty_pages += 1
-                if empty_pages >= 2:
-                    break
-                continue
+                found.append(candidate)
+            return found
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        for q_variant in query_variants:
+            if len(saved) >= clamped:
+                break
             empty_pages = 0
-            with ThreadPoolExecutor(max_workers=6) as pool:
-                for fetched in pool.map(_fetch_image, candidates):
-                    if len(saved) >= clamped:
+            for page in range(max_pages_per_variant):
+                if len(saved) >= clamped:
+                    break
+                first = 1 + page * page_size
+                candidates: list[str] = []
+                for endpoint in (
+                    f"https://www.bing.com/images/async?q={quote(q_variant)}&first={first}&count={page_size}&adlt=moderate",
+                    f"https://www.bing.com/images/search?q={quote(q_variant)}&first={first}&form=HDRSC2",
+                ):
+                    html_proc = subprocess.run(
+                        [*curl_base, endpoint],
+                        capture_output=True,
+                        text=True,
+                        timeout=25,
+                    )
+                    if html_proc.returncode == 0 and html_proc.stdout:
+                        candidates.extend(_extract_candidates(html_proc.stdout))
+                    if candidates:
                         break
-                    if fetched is None:
-                        continue
-                    suffix, payload = fetched
-                    out_path = outbox / f"search_{len(saved) + 1:04d}{suffix}"
-                    out_path.write_bytes(payload)
-                    saved.append(out_path)
-                    if progress_callback is not None:
-                        progress_callback(len(saved), clamped)
+                    time.sleep(0.5)
+                if not candidates:
+                    empty_pages += 1
+                    if empty_pages >= 2:
+                        break
+                    continue
+                empty_pages = 0
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    for fetched in pool.map(_fetch_image, candidates):
+                        if len(saved) >= clamped:
+                            break
+                        if fetched is None:
+                            continue
+                        suffix, payload = fetched
+                        out_path = outbox / f"search_{len(saved) + 1:04d}{suffix}"
+                        out_path.write_bytes(payload)
+                        saved.append(out_path)
+                        if progress_callback is not None:
+                            progress_callback(len(saved), clamped)
     return tuple(saved)
 
 
