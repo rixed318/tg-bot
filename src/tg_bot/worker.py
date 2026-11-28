@@ -36,6 +36,7 @@ from tg_bot.config import (
 )
 from tg_bot.courier import (
     apply_sender_policy,
+    classify_courier_send_as_document,
     configured_owner_id,
     delivery_note,
     job_directory,
@@ -282,8 +283,9 @@ def _handle_media_pack_command(
     items = list(payload.get("items") or [])
     if not items:
         raise RuntimeError(f"Media pack batch {batch_id} has no items")
-    if len(items) > 100:
-        raise RuntimeError(f"Media pack batch {batch_id} exceeds 100 items")
+    max_items = 200 if str(payload.get("pack_kind") or "sticker") == "emoji" else 120
+    if len(items) > max_items:
+        raise RuntimeError(f"Media pack batch {batch_id} exceeds {max_items} items")
 
     missing = [
         item
@@ -1075,6 +1077,54 @@ def _finish_courier(
     )
 
 
+def _build_packs_from_photos(
+    token: str,
+    task: dict[str, Any],
+    photos: tuple[Path, ...],
+    work_dir: Path,
+    *,
+    make_sticker: bool,
+    make_emoji: bool,
+    title: str | None = None,
+) -> list[str]:
+    """Create sticker and/or custom emoji packs from downloaded photos and return their links."""
+    urls: list[str] = []
+    sender_id = int(task.get("sender_id") or 0)
+    if sender_id <= 0 or not photos:
+        return urls
+    kinds: list[str] = []
+    if make_sticker:
+        kinds.append("sticker")
+    if make_emoji:
+        kinds.append("emoji")
+    for kind in kinds:
+        is_emoji = kind == "emoji"
+        max_items = 200 if is_emoji else 120
+        out_dir = work_dir / f"pack-{kind}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        converted: list[Path] = []
+        for idx, src in enumerate(photos[:max_items], start=1):
+            out_webp = out_dir / f"item_{idx:03d}.webp"
+            try:
+                converted.append(
+                    make_clean_sticker_webp(src, out_webp, max_dim=100 if is_emoji else 512)
+                )
+            except Exception as exc:
+                LOGGER.warning("Skipping pack item %s: %s", src.name, exc)
+        if not converted:
+            continue
+        default_title = "Мои видеоэмодзи" if is_emoji else "Мой стикерпак"
+        pack_url = create_sticker_set(
+            token,
+            user_id=sender_id,
+            title=(title or default_title)[:64],
+            sticker_paths=converted,
+            is_emoji=is_emoji,
+        )
+        urls.append(pack_url)
+    return urls
+
+
 def _handle_pending_image_search(
     token: str,
     task: dict[str, Any],
@@ -1109,6 +1159,25 @@ def _handle_pending_image_search(
             send_html_fn=send_rich_html,
         )
         summary = f"Отправил {len(photos)} фото."
+        if pending.also_make_sticker or pending.also_make_emoji:
+            pack_urls = _build_packs_from_photos(
+                token,
+                task,
+                photos,
+                work_dir,
+                make_sticker=pending.also_make_sticker,
+                make_emoji=pending.also_make_emoji,
+                title=pending.pack_title,
+            )
+            if pack_urls:
+                links_html = "\n".join(f'• <a href="{u}">{u}</a>' for u in pack_urls)
+                send_rich_html(
+                    token,
+                    task,
+                    f"✨ Собрала паки из скачанных фото:\n{links_html}",
+                    int(task["message_id"]),
+                )
+                summary = f"{summary} Паки: {', '.join(pack_urls)}"
     except Exception as exc:
         summary = f"Не получилось отправить фото: {exc}"
         send_rich_html(token, task, summary, int(task["message_id"]))
@@ -1132,6 +1201,7 @@ def _handle_courier_request(
         owner_id=configured_owner_id(),
     )
     anchor = int(task.get("message_id") or 0) or None
+    as_document = classify_courier_send_as_document(str(task.get("text") or ""))
     job = job_directory(CACHE_DIR, str(task["id"]))
     status_message_id: int | None = None
     try:
@@ -1143,6 +1213,7 @@ def _handle_courier_request(
             job,
             max_filesize=max_filesize_arg(shutil.disk_usage(job).free),
             timeout_seconds=3 * 3600,
+            prefer_mp4=not as_document,
         )
         if not files:
             raise RuntimeError("Загрузчик не вернул файл")
@@ -1198,7 +1269,7 @@ def _handle_courier_request(
                 part,
                 reply_to_message_id=anchor if same_chat and index == 1 else None,
                 caption=caption,
-                as_video=playable,
+                as_video=playable and not as_document,
                 require_user=owner_used,
             )
         note = delivery_note(
@@ -1524,6 +1595,7 @@ def process_one(token: str) -> bool:
                     LOGGER.warning("Image generation failed for task %s: %s", task_id, exc)
 
             pending_image_question_asked = False
+            searched_photos: tuple[Path, ...] = ()
             if parsed.image_search_query:
                 if parsed.image_search_count >= CONFIRM_THRESHOLD:
                     q_mid = send_rich_html(
@@ -1541,12 +1613,15 @@ def process_one(token: str) -> bool:
                             pinterest_only=parsed.image_search_pinterest,
                             question_message_id=q_mid,
                             created_at=time.time(),
+                            also_make_sticker=parsed.make_sticker,
+                            also_make_emoji=parsed.make_emoji,
+                            pack_title=parsed.sticker_pack_title or parsed.emoji_pack_title,
                         )
                     )
                     pending_image_question_asked = True
                 else:
                     try:
-                        run_image_search_delivery(
+                        searched_photos = run_image_search_delivery(
                             token,
                             task,
                             query=parsed.image_search_query,
@@ -1605,6 +1680,8 @@ def process_one(token: str) -> bool:
 
                 if attachment is not None:
                     _add_sticker_src(attachment)
+                for sp in searched_photos:
+                    _add_sticker_src(sp)
                 seen_fids: set[str] = {str(task.get("photo_file_id") or "")}
                 for u_idx, u_item in enumerate(unanswered):
                     fid = str(u_item.get("photo_file_id") or "")

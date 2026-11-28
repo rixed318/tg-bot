@@ -415,6 +415,7 @@ def download_public_media(
     *,
     max_filesize: str = "4G",
     timeout_seconds: int = 1200,
+    prefer_mp4: bool = True,
 ) -> tuple[Path, ...]:
     validate_download_url(url)
     target = work_dir / "downloads"
@@ -428,6 +429,7 @@ def download_public_media(
             "--max-filesize",
             max_filesize,
             *(["--proxy", proxy_url] if proxy_url else []),
+            *(["--merge-output-format", "mp4", "--remux-video", "mp4"] if prefer_mp4 else []),
             "--paths",
             str(target),
             "--print",

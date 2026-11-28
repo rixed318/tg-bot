@@ -36,6 +36,9 @@ class PendingImageSearch:
     pinterest_only: bool
     question_message_id: int
     created_at: float
+    also_make_sticker: bool = False
+    also_make_emoji: bool = False
+    pack_title: str | None = None
 
 
 def _pending_file(chat_id: int, sender_id: int) -> Path:

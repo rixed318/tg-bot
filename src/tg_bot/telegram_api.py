@@ -446,9 +446,10 @@ def create_sticker_set(
     if not payload.get("ok"):
         raise RuntimeError(f"createNewStickerSet failed: {payload}")
 
-    # Telegram accepts up to 50 initial stickers. Add the remainder one by one;
-    # a pack collection in the bot is intentionally capped at 100 items.
-    for path in sticker_paths[50:100]:
+    # Telegram accepts up to 50 initial items, up to 120 for regular stickers
+    # and up to 200 for custom emoji sets.
+    max_items = 200 if is_emoji else 120
+    for path in sticker_paths[50:max_items]:
         fmt = "video" if path.suffix.lower() == ".webm" else "static"
         sticker_spec = {
             "sticker": "attach://sticker",

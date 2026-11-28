@@ -1105,9 +1105,11 @@ async def main() -> None:
                 media_kind=pack_media_kind,
                 duration=pack_duration,
             )
-            if ordinal > 100:
+            max_pack_items = 200 if active_pack["pack_kind"] == "emoji" else 120
+            if ordinal > max_pack_items:
                 await message.answer(
-                    "В одном паке максимум 100 файлов. Эти 100 уже сохранены — для остальных начни новый пак."
+                    f"В одном паке максимум {max_pack_items} файлов. "
+                    f"Эти {max_pack_items} уже сохранены — для остальных начни новый пак."
                 )
                 return
             if added:
