@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
+import logging
 from pathlib import Path
 import re
 import subprocess
@@ -18,6 +19,9 @@ from tg_bot.config import (
 )
 from tg_bot.llm_client import run_llm_prompt
 from tg_bot.personas import get_persona_prompt
+
+
+LOGGER = logging.getLogger(__name__)
 
 # Strict word-boundary bot name triggers (avoid substring false-positives like "ситуации" or "работа").
 BOT_NAME_PATTERN = re.compile(
@@ -283,12 +287,25 @@ def evaluate_trigger(
 Верни СТРОГО один JSON-объект без пояснений вокруг:
 {{"should_reply": true или false, "reason": "краткая причина на русском", "target_message_ids": [список msg_id из неотвеченных, которые стоит объединить в одном ГС, либо [] если should_reply=false]}}"""
 
-    raw_out = run_llm_prompt(
-        classifier_prompt,
-        work_dir=work_dir,
-        model_id=TRIGGER_MODEL,
-        timeout_seconds=90,
-    )
+    try:
+        raw_out = run_llm_prompt(
+            classifier_prompt,
+            work_dir=work_dir,
+            model_id=TRIGGER_MODEL,
+            timeout_seconds=45,
+        )
+    except Exception as error:
+        # This classifier only decides whether to join an otherwise ordinary
+        # group conversation. Direct calls and commands return above, so a
+        # provider timeout must never fail the whole queued task.
+        LOGGER.warning("Trigger classifier failed; safely skipping: %s", error)
+        return TriggerDecision(
+            should_reply=False,
+            flag="skip",
+            reason="классификатор временно недоступен, безопасный пропуск",
+            target_message_ids=(),
+            explicit=False,
+        )
     return parse_trigger_json(raw_out, available_ids)
 
 

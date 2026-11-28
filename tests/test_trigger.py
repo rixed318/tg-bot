@@ -129,6 +129,24 @@ def test_explicit_call_does_not_merge_unrelated_prior_request(tmp_path: Path) ->
     assert decision.target_message_ids == (8753, 8754)
 
 
+def test_spontaneous_trigger_failure_is_safe_skip(tmp_path: Path, monkeypatch) -> None:
+    import tg_bot.trigger as trigger
+
+    def fail(*args, **kwargs):
+        raise TimeoutError("provider stalled")
+
+    monkeypatch.setattr(trigger, "run_llm_prompt", fail)
+    decision = trigger.evaluate_trigger(
+        {"chat_id": -100, "message_id": 9, "text": "обычный разговор"},
+        tmp_path,
+        unanswered=[{"message_id": 9, "sender_name": "А", "text": "обычный разговор"}],
+        cooldown_seconds=0,
+    )
+    assert decision.should_reply is False
+    assert decision.flag == "skip"
+    assert "недоступен" in decision.reason
+
+
 def test_strip_meta_thoughts_removes_grok_progress_paragraphs() -> None:
     from tg_bot.llm_client import strip_meta_thoughts
 
