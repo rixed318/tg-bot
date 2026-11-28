@@ -57,6 +57,8 @@ def test_pending_image_search_roundtrip_and_replies(tmp_path: Path, monkeypatch)
     assert load_pending_image_search(-1003800116774, 1028922964) is None
 
     assert is_affirmative_reply("Да!") is True
+    assert is_affirmative_reply("Да мэнчик") is True
     assert is_affirmative_reply("давай") is True
+    assert is_affirmative_reply("да нет, отмена") is False
     assert is_negative_reply("нет") is True
     assert "40% (40/100)" in render_image_progress("🔎 Ищу...", 40, 100)

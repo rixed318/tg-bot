@@ -18,11 +18,11 @@ PENDING_TTL_SECONDS = 15 * 60
 
 _AFFIRMATIVE_RE = re.compile(
     r"^\s*(?:да+|ага|угу|конечно|давай|погнали|го|ок(?:ей)?|yes|yep|yeah|"
-    r"точно|реально|делай|грузи|отправляй|подтверждаю|шл[ию]|кидай)\b[!.\s]*$",
+    r"точно|реально|делай|грузи|отправляй|подтверждаю|шл[ию]|кидай)\b",
     re.IGNORECASE,
 )
 _NEGATIVE_RE = re.compile(
-    r"^\s*(?:нет|неа|не\s+надо|отмена|отбой|стоп|хватит|cancel|no)\b[!.\s]*$",
+    r"\b(?:нет|неа|не\s+надо|отмена|отбой|стоп|хватит|cancel|no)\b",
     re.IGNORECASE,
 )
 
@@ -74,11 +74,13 @@ def clear_pending_image_search(chat_id: int, sender_id: int) -> None:
 
 
 def is_affirmative_reply(text: str) -> bool:
+    if is_negative_reply(text):
+        return False
     return bool(_AFFIRMATIVE_RE.match(text or ""))
 
 
 def is_negative_reply(text: str) -> bool:
-    return bool(_NEGATIVE_RE.match(text or ""))
+    return bool(_NEGATIVE_RE.search(text or ""))
 
 
 def render_image_progress(stage: str, done: int, total: int, *, html_mode: bool = True) -> str:
