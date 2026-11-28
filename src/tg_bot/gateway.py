@@ -1026,6 +1026,16 @@ async def main() -> None:
         configured = get_group()
         if not configured:
             return
+        if (
+            message.pinned_message is not None
+            and message.from_user is not None
+            and message.from_user.id == me.id
+        ):
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            return
         if message.from_user is None or message.from_user.is_bot:
             return
         is_group = message.chat.id == configured[0]

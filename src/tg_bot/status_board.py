@@ -22,6 +22,7 @@ from tg_bot.telegram_api import (
 @dataclass
 class _ChatBoard:
     message_id: int | None = None
+    is_pinned: bool = False
     jobs: dict[str, tuple[str, str]] | None = None
     last_edit_at: float = 0.0
     last_rendered: str = ""
@@ -93,14 +94,20 @@ class StatusBoardManager:
                     board.last_rendered = rendered
                     board.last_edit_at = time.monotonic()
                     self._save_msg_id(chat_id, mid)
-                    if chat_id < 0:
-                        pin_message(token, chat_id, mid)
                 except Exception:
                     board.message_id = None
             elif rendered != board.last_rendered:
                 if edit_message_text(token, chat_id, board.message_id, rendered):
                     board.last_rendered = rendered
                     board.last_edit_at = time.monotonic()
+            if (
+                board.message_id is not None
+                and chat_id < 0
+                and len(board.jobs) >= 2
+                and not board.is_pinned
+            ):
+                if pin_message(token, chat_id, board.message_id):
+                    board.is_pinned = True
 
     def update_job(
         self,
@@ -136,11 +143,13 @@ class StatusBoardManager:
             board.jobs.pop(job_id, None)
             if not board.jobs:
                 mid = board.message_id
+                was_pinned = board.is_pinned
                 board.message_id = None
+                board.is_pinned = False
                 board.last_rendered = ""
                 self._save_msg_id(chat_id, None)
                 if mid is not None:
-                    if chat_id < 0:
+                    if chat_id < 0 and was_pinned:
                         unpin_message(token, chat_id, mid)
                     delete_message(token, chat_id, mid)
                 return

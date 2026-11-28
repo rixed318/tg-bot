@@ -5,7 +5,9 @@ from pathlib import Path
 import tg_bot.status_board as sb
 
 
-def test_status_board_pins_edits_and_cleans_up(tmp_path: Path, monkeypatch) -> None:
+def test_status_board_pins_only_for_two_or_more_jobs_and_cleans_up(
+    tmp_path: Path, monkeypatch
+) -> None:
     monkeypatch.setattr(sb, "CACHE_DIR", tmp_path)
     sent: list[str] = []
     edited: list[str] = []
@@ -28,12 +30,16 @@ def test_status_board_pins_edits_and_cleans_up(tmp_path: Path, monkeypatch) -> N
     task = {"chat_id": -1003800116774}
     board.start_job("tok", task, "272", "Скачивание видео", "старт", fake_send)
     assert len(sent) == 1
-    assert pinned == [555]
+    assert pinned == []  # Only 1 job active: do not pin yet
+
+    board.start_job("tok", task, "273", "Поиск фото", "старт", fake_send)
+    assert pinned == [555]  # 2+ jobs active: pin silently
 
     board.update_job("tok", -1003800116774, "272", "загружаю 50%", force=True)
-    assert len(edited) == 1
-    assert "50%" in edited[0]
+    assert any("50%" in item for item in edited)
 
     board.finish_job("tok", -1003800116774, "272")
+    assert deleted == []  # Still 1 job active
+    board.finish_job("tok", -1003800116774, "273")
     assert unpinned == [555]
     assert deleted == [555]
