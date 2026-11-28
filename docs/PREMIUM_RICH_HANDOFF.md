@@ -19,7 +19,18 @@ For near-100% likeness on Ruslan (or any character with >=2–5 minutes of clean
   - `--video-note` / `--voice` for sending circular video notes and voice messages from the Premium account,
   - `--file` up to 4 GiB (Telegram Premium limit).
 
+### Current production truth (audited 2026-11-28)
+- The session named `premium` is currently authorized as the bot account
+  `@w_tau_swag_bot`, not as Ruslan's personal Premium account, and Telegram
+  reports `premium=False` for it.
+- Therefore the `/commands` label must not promise “мой аккаунт” until a real
+  user session is authorized and verified. Bot commands/widgets and personal
+  account delivery must remain separate transports.
+- Rich HTML currently needs safe splitting instead of raw `[:4096]` truncation.
+
 ### Full Account Mode (Sending All Replies as User Account)
 To switch the bot completely to the user's Telegram Premium account:
-1. Enable `"use_userbot": "1"` in `settings` (can be wired as a `/commands` toggle).
-2. Route `send_message`, `send_voice`, and `send_video_note` through `premium_transport.py` (or a persistent Telethon sidecar daemon) so every reply carries Telegram Premium capabilities (custom animated emoji `<tg-emoji>`, 4096+ char captions, 4 GB uploads, and native profile appearance).
+1. Authorize and verify a real user Telethon session using the already configured
+   API ID/hash plus phone, OTP, and optional 2FA. Do not send those secrets in chat.
+2. Only then enable `"use_userbot": "1"` in settings.
+3. Route `send_message`, `send_voice`, and `send_video_note` through `premium_transport.py` (or a persistent Telethon sidecar daemon) so every reply carries Telegram Premium capabilities (custom animated emoji `<tg-emoji>`, 4096+ char captions, 4 GB uploads, and native profile appearance).

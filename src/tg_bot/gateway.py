@@ -30,11 +30,14 @@ from aiogram.types import (
 try:
     from tg_bot.queue_db import (
         enqueue,
+        clear_pending_media_action,
         get_bot_settings,
+        get_pending_media_action,
         get_group,
         is_muted,
         remember_message,
         remember_participant,
+        save_pending_media_action,
         set_bot_setting,
         set_group,
         set_muted,
@@ -42,11 +45,14 @@ try:
 except ImportError:
     from joke_bot_queue import (
         enqueue,
+        clear_pending_media_action,
         get_bot_settings,
+        get_pending_media_action,
         get_group,
         is_muted,
         remember_message,
         remember_participant,
+        save_pending_media_action,
         set_bot_setting,
         set_group,
         set_muted,
@@ -934,6 +940,7 @@ async def main() -> None:
         )
         text = (message.text or message.caption or "").strip()
         photo_file_id, attachment_kind = _extract_attachment(message)
+        visible_text = text
         if attachment_kind:
             marker = f"[К сообщению прикреплено: {attachment_kind}]"
             text = f"{text}\n{marker}" if text else marker
@@ -953,9 +960,112 @@ async def main() -> None:
             photo_file_id=photo_file_id,
             reply_to_message_id=reply.message_id if reply else None,
         )
+
         if is_group and is_muted():
             return
 
+        # Video stickers are capped at 3 seconds. Handle the selection as a
+        # durable dialog state instead of hoping that the LLM remembers to ask.
+        try:
+            from tg_bot.sticker_flow import (
+                format_time_range,
+                is_sticker_request,
+                parse_time_range,
+                requested_media_kind,
+                validate_time_range,
+            )
+        except ImportError:  # standalone VPS deployment
+            from joke_bot_sticker_flow import (
+                format_time_range,
+                is_sticker_request,
+                parse_time_range,
+                requested_media_kind,
+                validate_time_range,
+            )
+
+        pending = get_pending_media_action(message.chat.id, message.from_user.id)
+        selected_range = parse_time_range(visible_text)
+        if pending is not None and selected_range is not None and photo_file_id is None:
+            range_error = validate_time_range(
+                selected_range,
+                media_duration=float(pending["duration"]),
+            )
+            if range_error:
+                await message.answer(range_error, reply_to_message_id=message.message_id)
+                return
+            normalized_range = format_time_range(selected_range)
+            internal_text = (
+                f"__VIDEO_STICKER__:{pending['media_kind']}:{normalized_range}"
+            )
+            queued = enqueue(
+                chat_id=message.chat.id,
+                thread_id=message.message_thread_id or pending.get("thread_id"),
+                message_id=message.message_id,
+                reply_to_message_id=int(pending["source_message_id"]),
+                sender_id=message.from_user.id,
+                sender_name=message.from_user.full_name,
+                text=internal_text,
+                reply_context="Выбран диапазон для ранее отправленного видео",
+                photo_file_id=str(pending["file_id"]),
+                reply_to_is_bot=True,
+                is_mention=True,
+            )
+            if queued:
+                clear_pending_media_action(message.chat.id, message.from_user.id)
+            return
+
+        video_duration = float(
+            (message.video.duration if message.video else 0)
+            or (message.video_note.duration if message.video_note else 0)
+            or 0
+        )
+        if (
+            photo_file_id
+            and video_duration > 3.0
+            and is_sticker_request(visible_text)
+            and selected_range is not None
+        ):
+            range_error = validate_time_range(selected_range, media_duration=video_duration)
+            if range_error:
+                await message.answer(range_error, reply_to_message_id=message.message_id)
+                return
+            normalized_range = format_time_range(selected_range)
+            enqueue(
+                chat_id=message.chat.id,
+                thread_id=message.message_thread_id,
+                message_id=message.message_id,
+                reply_to_message_id=message.message_id,
+                sender_id=message.from_user.id,
+                sender_name=message.from_user.full_name,
+                text=f"__VIDEO_STICKER__:{requested_media_kind(visible_text)}:{normalized_range}",
+                reply_context=None,
+                photo_file_id=photo_file_id,
+                reply_to_is_bot=True,
+                is_mention=True,
+            )
+            return
+        if (
+            photo_file_id
+            and video_duration > 3.0
+            and is_sticker_request(visible_text)
+            and selected_range is None
+        ):
+            save_pending_media_action(
+                chat_id=message.chat.id,
+                sender_id=message.from_user.id,
+                source_message_id=message.message_id,
+                thread_id=message.message_thread_id,
+                file_id=photo_file_id,
+                media_kind=requested_media_kind(visible_text),
+                duration=video_duration,
+            )
+            await message.answer(
+                f"Видео длится {video_duration:g} секунд, а стикер может быть максимум 3 секунды. "
+                "Напиши нужный диапазон, например <code>5–8</code> или <code>00:05–00:08</code>.",
+                parse_mode="HTML",
+                reply_to_message_id=message.message_id,
+            )
+            return
         enqueue(
             chat_id=message.chat.id,
             thread_id=message.message_thread_id,

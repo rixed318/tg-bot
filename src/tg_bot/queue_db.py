@@ -108,6 +108,17 @@ def connect(path: Path = DEFAULT_DATABASE) -> Iterator[sqlite3.Connection]:
                 last_answered_message_id integer not null default 0,
                 last_bot_reply_at text
             );
+            create table if not exists pending_media_actions (
+                chat_id integer not null,
+                sender_id integer not null,
+                source_message_id integer not null,
+                thread_id integer,
+                file_id text not null,
+                media_kind text not null,
+                duration real not null,
+                created_at text not null,
+                primary key(chat_id, sender_id)
+            );
             """
         )
         _ensure_column(database, "tasks", "photo_file_id", "text")
@@ -208,6 +219,76 @@ def get_bot_settings(path: Path = DEFAULT_DATABASE) -> dict[str, str]:
     with connect(path) as database:
         rows = database.execute("select key, value from settings").fetchall()
     return {str(row["key"]): str(row["value"]) for row in rows}
+
+
+def save_pending_media_action(
+    *,
+    chat_id: int,
+    sender_id: int,
+    source_message_id: int,
+    thread_id: int | None,
+    file_id: str,
+    media_kind: str,
+    duration: float,
+    path: Path = DEFAULT_DATABASE,
+) -> None:
+    """Remember a long video while waiting for the user's <=3 second range."""
+    with connect(path) as database:
+        database.execute(
+            """
+            insert into pending_media_actions(
+                chat_id, sender_id, source_message_id, thread_id,
+                file_id, media_kind, duration, created_at
+            ) values (?, ?, ?, ?, ?, ?, ?, ?)
+            on conflict(chat_id, sender_id) do update set
+                source_message_id=excluded.source_message_id,
+                thread_id=excluded.thread_id,
+                file_id=excluded.file_id,
+                media_kind=excluded.media_kind,
+                duration=excluded.duration,
+                created_at=excluded.created_at
+            """,
+            (
+                chat_id,
+                sender_id,
+                source_message_id,
+                thread_id,
+                file_id,
+                media_kind,
+                duration,
+                now_iso(),
+            ),
+        )
+
+
+def get_pending_media_action(
+    chat_id: int,
+    sender_id: int,
+    *,
+    path: Path = DEFAULT_DATABASE,
+) -> dict[str, Any] | None:
+    """Return a non-expired pending range request for this user and chat."""
+    cutoff = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
+    with connect(path) as database:
+        database.execute("delete from pending_media_actions where created_at < ?", (cutoff,))
+        row = database.execute(
+            "select * from pending_media_actions where chat_id=? and sender_id=?",
+            (chat_id, sender_id),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def clear_pending_media_action(
+    chat_id: int,
+    sender_id: int,
+    *,
+    path: Path = DEFAULT_DATABASE,
+) -> None:
+    with connect(path) as database:
+        database.execute(
+            "delete from pending_media_actions where chat_id=? and sender_id=?",
+            (chat_id, sender_id),
+        )
 
 
 def remember_participant(

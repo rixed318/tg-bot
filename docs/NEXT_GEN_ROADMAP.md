@@ -17,7 +17,18 @@ Telegram limits animated/video stickers and custom emojis to **<= 3.0 seconds**,
   - `make_clean_emoji_webp` (`100×100` `.webp` for photo -> emoji).
   - `make_video_sticker_or_emoji_webm` (`512×512` or `100×100` `.webm` VP9, `<= 3s`, supports `--start` / `--end` time range).
   - Directives: `[[make-emoji]]`, `[[make-sticker:00:05-00:08]]`, `[[make-emoji:00:05-00:08]]`.
-- **Next:** If user sends a >4s video asking for a sticker/emoji without specifying timestamps, the bot asks which 3-second range (`например 00:05-00:08`) to cut.
+- **Implemented 2026-11-28 (deterministic flow, not an LLM prompt):**
+  - A video longer than 3 seconds with a sticker/emoji request is stored in
+    `pending_media_actions` for 24 hours and the bot always asks for a range.
+  - Follow-ups such as `5–8`, `с 5 по 8`, and `00:05–00:08` are validated against
+    the source duration and the 3-second Telegram limit.
+  - After selection, `__VIDEO_STICKER__` is handled directly by the worker; the
+    model cannot forget the source video or silently choose the first 3 seconds.
+  - A video sticker is returned directly. A custom video emoji is placed in a
+    new custom-emoji set and the user receives its add-pack link.
+  - `rixed-joke-gemini.service` now has `/home/rus/.local/bin` in `PATH`, fixing
+    the hidden F5-TTS -> Edge-TTS fallback and failed FFmpeg conversions.
+- **Verified:** `44 passed`; gateway and worker active after deployment.
 
 ## 3. In-Chat Games & Leaderboard (`src/tg_bot/games.py`)
 - Persistent leaderboard by `user_id`, `username`, `display_name`, `game`, `score`.

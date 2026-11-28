@@ -58,6 +58,7 @@ from tg_bot.singing_cover import (
 )
 from tg_bot.telegram_api import (
     copy_current_message_to_group,
+    create_sticker_set,
     download_telegram_file,
     send_animation,
     send_chat_action,
@@ -94,6 +95,9 @@ IMAGE_REQUEST = re.compile(
 VISUAL_CONTEXT_REQUEST = re.compile(
     r"\b(фот\w*|изображени\w*|картин\w*|скрин\w*|нарис\w*|мем\w*|визуал\w*)\b",
     re.IGNORECASE,
+)
+VIDEO_STICKER_COMMAND = re.compile(
+    r"^__VIDEO_STICKER__:(?P<kind>sticker|emoji):(?P<range>\d+(?:\.\d+)?-\d+(?:\.\d+)?)$"
 )
 
 
@@ -160,6 +164,77 @@ def _schedule_drive_sync(*, force: bool = False) -> None:
         name="drive-context-sync",
         daemon=True,
     ).start()
+
+
+def _handle_video_sticker_command(
+    token: str,
+    task: dict[str, Any],
+    work_dir: Path,
+    claimed_ids: list[str],
+) -> bool:
+    """Create a selected video sticker without another probabilistic LLM turn."""
+    match = VIDEO_STICKER_COMMAND.fullmatch(str(task.get("text") or "").strip())
+    if match is None:
+        return False
+    file_id = str(task.get("photo_file_id") or "")
+    if not file_id:
+        raise RuntimeError("Pending video sticker lost its Telegram file_id")
+
+    kind = match.group("kind")
+    time_range = match.group("range")
+    source = download_telegram_file(token, file_id, work_dir, "video-sticker-source")
+    output = work_dir / "outbox" / f"{kind}_{task['id']}.webm"
+    make_video_sticker_or_emoji_webm(
+        source,
+        output,
+        is_emoji=kind == "emoji",
+        time_range=time_range,
+    )
+    if kind == "emoji":
+        pack_url = create_sticker_set(
+            token,
+            user_id=int(task["sender_id"]),
+            title="Видеоэмодзи",
+            sticker_paths=[output],
+            is_emoji=True,
+        )
+        sent_message_id = send_rich_html(
+            token,
+            task,
+            f'✨ <a href="{pack_url}">Добавить готовый видеоэмодзи</a>',
+            reply_to_message_id=int(task.get("message_id") or 0),
+        )
+        record_bot_message(int(task["chat_id"]), sent_message_id, int(task["id"]))
+    else:
+        send_sticker(
+            token,
+            task,
+            output,
+            reply_to_message_id=int(task.get("message_id") or 0),
+        )
+    archive_on_drive(
+        output,
+        task,
+        category="stickers",
+        stable_key=f"{kind}:{task['id']}:{time_range}",
+    )
+    response = f"[video-{kind} range={time_range}]"
+    remote_queue(
+        "complete",
+        "--ids",
+        ",".join(claimed_ids),
+        "--response-base64",
+        encoded(response),
+        "--flag",
+        "reply",
+        "--reason-base64",
+        encoded("детерминированное создание видео-стикера по выбранному диапазону"),
+        "--answered-up-to",
+        str(task["message_id"]),
+        "--primary-id",
+        str(task["id"]),
+    )
+    return True
 
 
 def _transcribe_unanswered_audio(
@@ -790,6 +865,10 @@ def process_one(token: str) -> bool:
             (work_dir / "outbox").mkdir(mode=0o700)
 
             if _handle_voice_admin_command(token, task, work_dir, claimed_ids):
+                _schedule_drive_sync()
+                return True
+
+            if _handle_video_sticker_command(token, task, work_dir, claimed_ids):
                 _schedule_drive_sync()
                 return True
 
