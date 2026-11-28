@@ -39,6 +39,17 @@ REMOTE_QUEUE_SCRIPT = os.environ.get(
     "TG_BOT_REMOTE_QUEUE", "/opt/rixed-joke-bot/joke_bot_queue.py"
 )
 
+# The official local Bot API Server keeps the bot as sender while allowing
+# uploads up to 2 GB. Default remains Telegram's cloud endpoint.
+BOT_API_BASE = os.environ.get("TG_BOT_API_BASE", "https://api.telegram.org").rstrip("/")
+BOT_API_IS_LOCAL = BOT_API_BASE not in {
+    "https://api.telegram.org",
+    "http://api.telegram.org",
+}
+MAX_BOT_UPLOAD_BYTES = int(
+    os.environ.get("TG_BOT_MAX_UPLOAD_MB", "1024" if BOT_API_IS_LOCAL else "49")
+) * 1024 * 1024
+
 WORK_DIR = Path(os.environ.get("TG_BOT_WORK_DIR", "/tmp/rixed-joke-gemini"))
 CACHE_DIR = Path(
     os.environ.get("TG_BOT_CACHE_DIR", str(Path.home() / ".cache" / "rixed-joke-bot"))
@@ -69,7 +80,9 @@ INLINE_HISTORY_LIMIT = int(os.environ.get("TG_BOT_INLINE_HISTORY", "25"))
 DRIVE_SYNC_INTERVAL_SECONDS = int(os.environ.get("TG_BOT_DRIVE_SYNC_INTERVAL", "120"))
 
 MAX_PHOTO_BYTES = 10 * 1024 * 1024
-MAX_MEDIA_BYTES = 20 * 1024 * 1024
+MAX_MEDIA_BYTES = int(
+    os.environ.get("TG_BOT_MAX_INCOMING_MB", "1024" if BOT_API_IS_LOCAL else "20")
+) * 1024 * 1024
 
 PHOTO_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv", ".webm"}

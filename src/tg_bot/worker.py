@@ -24,6 +24,7 @@ from tg_bot.config import (
     CACHE_DIR,
     DRIVE_SYNC_INTERVAL_SECONDS,
     GROUP_DEBOUNCE_SECONDS,
+    MAX_BOT_UPLOAD_BYTES,
     PHOTO_SUFFIXES,
     REMOTE_PYTHON,
     REMOTE_QUEUE_SCRIPT,
@@ -1327,12 +1328,14 @@ def process_one(token: str) -> bool:
                     send_sticker(token, delivery_task, path, delivery_reply_id)
                 elif sfx == ".gif" or (sfx == ".mp4" and "anim" in name_lower):
                     send_animation(token, delivery_task, path, delivery_reply_id)
-                elif sfx in VIDEO_SUFFIXES and path.stat().st_size <= 49 * 1024 * 1024:
+                elif sfx in VIDEO_SUFFIXES and path.stat().st_size <= MAX_BOT_UPLOAD_BYTES:
                     send_video(token, delivery_task, path, delivery_reply_id)
-                elif path.stat().st_size <= 49 * 1024 * 1024:
+                elif path.stat().st_size <= MAX_BOT_UPLOAD_BYTES:
                     send_document(token, delivery_task, path, delivery_reply_id)
                 else:
-                    _send_large_document(delivery_task, path, delivery_reply_id)
+                    raise ValueError(
+                        f"Файл превышает лимит Bot API: {path.stat().st_size} > {MAX_BOT_UPLOAD_BYTES}"
+                    )
 
             archive_text = spoken_transcript
             photo_count = len(outgoing_photos)
@@ -1382,6 +1385,8 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     token = read_token()
+    recovered = remote_queue("recover-processing")
+    LOGGER.info("Startup processing-task recovery: %s", recovered.strip())
     next_context_sync = 0.0
     while True:
         if time.monotonic() >= next_context_sync:

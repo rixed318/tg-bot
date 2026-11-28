@@ -793,6 +793,22 @@ def complete_tasks(
                 )
 
 
+def recover_processing_tasks(database: sqlite3.Connection) -> list[int]:
+    """Requeue work interrupted by the single worker process restarting."""
+    rows = database.execute("select id from tasks where status='processing'").fetchall()
+    ids = [int(row["id"]) for row in rows]
+    database.execute(
+        """
+        update tasks
+        set status='queued', claimed_at=null,
+            attempts=max(attempts - 1, 0),
+            error='worker restarted while task was processing'
+        where status='processing'
+        """
+    )
+    return ids
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--database", type=Path, default=DEFAULT_DATABASE)
@@ -801,6 +817,7 @@ def main() -> None:
     commands.add_parser("claim")
     commands.add_parser("contexts")
     commands.add_parser("state")
+    commands.add_parser("recover-processing")
 
     complete = commands.add_parser("complete")
     complete.add_argument("--id", type=int, required=False)
@@ -860,6 +877,9 @@ def main() -> None:
                     }
                 )
             )
+        elif args.command == "recover-processing":
+            ids = recover_processing_tasks(database)
+            print(json.dumps({"status": "recovered", "ids": ids}))
         elif args.command == "complete":
             response = base64.b64decode(args.response_base64).decode()
             reason = (

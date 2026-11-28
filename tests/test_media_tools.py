@@ -6,6 +6,7 @@ import pytest
 
 from tg_bot.media_tools import parse_agent_response
 from tg_bot.telegram_api import multipart_form_data
+from tg_bot.telegram_api import _file_url, _method_url
 
 
 def test_parses_only_outbox_images(tmp_path: Path) -> None:
@@ -27,6 +28,11 @@ def test_multipart_contains_voice_field(tmp_path: Path) -> None:
     assert boundary.encode() in body
     assert b'name="voice"' in body
     assert b"OggS" in body
+
+
+def test_telegram_urls_use_configured_api_base() -> None:
+    assert _method_url("secret", "getMe").endswith("/botsecret/getMe")
+    assert _file_url("secret", "/tmp/file.mp4").endswith("/file/botsecret/tmp/file.mp4")
 
 
 def test_parses_singing_cover_directive(tmp_path: Path) -> None:

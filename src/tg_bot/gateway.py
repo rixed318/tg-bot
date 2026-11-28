@@ -15,6 +15,8 @@ from urllib.parse import quote
 import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ChatMemberStatus, ChatType, MessageEntityType
 from aiogram.filters import Command
 from aiogram.types import (
@@ -59,6 +61,8 @@ except ImportError:
     )
 
 LOGGER = logging.getLogger("rixed-joke-bot")
+_LOCAL_BOT_API = os.environ.get("TG_BOT_API_BASE", "https://api.telegram.org").rstrip("/") != "https://api.telegram.org"
+_MAX_INCOMING_BYTES = int(os.environ.get("TG_BOT_MAX_INCOMING_MB", "1024" if _LOCAL_BOT_API else "20")) * 1024 * 1024
 
 CHARACTER_CATALOG: list[tuple[str, str]] = [
     ("default", "Тау бао"),
@@ -207,19 +211,19 @@ def _extract_attachment(message: Message) -> tuple[str | None, str | None]:
     if message.photo:
         return message.photo[-1].file_id, "фотография"
     if message.audio:
-        fid = message.audio.file_id if (message.audio.file_size or 0) <= 20 * 1024 * 1024 else None
+        fid = message.audio.file_id if (message.audio.file_size or 0) <= _MAX_INCOMING_BYTES else None
         return fid, "аудиотрек"
     if message.voice:
         return message.voice.file_id, "голосовое сообщение"
     if message.video_note:
         fid = (
             message.video_note.file_id
-            if (message.video_note.file_size or 0) <= 20 * 1024 * 1024
+            if (message.video_note.file_size or 0) <= _MAX_INCOMING_BYTES
             else None
         )
         return fid, "видеосообщение"
     if message.video:
-        fid = message.video.file_id if (message.video.file_size or 0) <= 20 * 1024 * 1024 else None
+        fid = message.video.file_id if (message.video.file_size or 0) <= _MAX_INCOMING_BYTES else None
         return fid, "видео"
     if message.animation:
         return None, "анимация/GIF"
@@ -255,7 +259,14 @@ async def main() -> None:
     token = os.environ.get("BOT_TOKEN", "").strip()
     if not token:
         raise RuntimeError("BOT_TOKEN is missing")
-    bot = Bot(token)
+    bot_api_base = os.environ.get("TG_BOT_API_BASE", "https://api.telegram.org").rstrip("/")
+    if bot_api_base == "https://api.telegram.org":
+        bot = Bot(token)
+    else:
+        session = AiohttpSession(
+            api=TelegramAPIServer.from_base(bot_api_base, is_local=True)
+        )
+        bot = Bot(token, session=session)
     me = await bot.get_me()
     # Keep slash menu clean: /commands opens the full structured inline panel.
     await bot.set_my_commands(
@@ -408,7 +419,7 @@ async def main() -> None:
                             await callback.answer("Файл widget.html не найден", show_alert=True)
                             return
                         html_body = await resp.text()
-                    api_url = f"https://api.telegram.org/bot{bot.token}/sendWidget"
+                    api_url = f"{bot_api_base}/bot{bot.token}/sendWidget"
                     async with sess.post(
                         api_url,
                         json={"chat_id": cid, "html": html_body},

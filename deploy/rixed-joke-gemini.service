@@ -8,6 +8,7 @@ Type=simple
 WorkingDirectory=/home/rus/dev/tg-bot
 Environment=PYTHONPATH=/home/rus/dev/tg-bot/src
 Environment=PATH=/home/rus/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=TG_BOT_API_BASE=http://127.0.0.1:18081
 ExecStart=/home/rus/dev/tg-bot/.venv/bin/python -m tg_bot.worker
 Restart=always
 RestartSec=5

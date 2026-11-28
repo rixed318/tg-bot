@@ -6,19 +6,34 @@ import json
 import mimetypes
 from pathlib import Path
 import secrets
+import shutil
+import subprocess
 import time
 from typing import Any
 import urllib.parse
 import urllib.request
 
+import requests
+
 from tg_bot.config import (
+    BOT_API_BASE,
+    BOT_API_IS_LOCAL,
     MAX_MEDIA_BYTES,
     MAX_PHOTO_BYTES,
     AUDIO_SUFFIXES,
     MEDIA_SUFFIXES,
     VIDEO_SUFFIXES,
+    REMOTE_SSH_HOST,
 )
 from tg_bot.delete_messages import record_bot_message
+
+
+def _method_url(token: str, method: str) -> str:
+    return f"{BOT_API_BASE}/bot{token}/{method}"
+
+
+def _file_url(token: str, file_path: str) -> str:
+    return f"{BOT_API_BASE}/file/bot{token}/{file_path.lstrip('/')}"
 
 
 def multipart_form_data(
@@ -57,10 +72,7 @@ def download_telegram_file(
     token: str, file_id: str, work_dir: Path, stem: str = "input"
 ) -> Path:
     """Download an incoming Telegram attachment up to configured size limits."""
-    metadata_url = (
-        f"https://api.telegram.org/bot{token}/getFile?"
-        + urllib.parse.urlencode({"file_id": file_id})
-    )
+    metadata_url = _method_url(token, "getFile") + "?" + urllib.parse.urlencode({"file_id": file_id})
     last_error: Exception | None = None
     for attempt in range(3):
         try:
@@ -79,11 +91,28 @@ def download_telegram_file(
         suffix = ".jpg"
     target = work_dir / f"{stem}{suffix}"
     limit = MAX_MEDIA_BYTES if suffix in (VIDEO_SUFFIXES | AUDIO_SUFFIXES) else MAX_PHOTO_BYTES
-    media_url = f"https://api.telegram.org/file/bot{token}/{file_path}"
+    if BOT_API_IS_LOCAL and Path(file_path).is_absolute():
+        allowed_root = Path("/var/lib/telegram-bot-api")
+        remote_path = Path(file_path)
+        if allowed_root not in remote_path.parents:
+            raise ValueError(f"Unexpected local Bot API file path: {remote_path}")
+        subprocess.run(
+            ["scp", "-q", f"{REMOTE_SSH_HOST}:{remote_path}", str(target)],
+            check=True,
+            timeout=600,
+        )
+        if target.stat().st_size > limit:
+            target.unlink(missing_ok=True)
+            raise ValueError(f"Telegram media exceeds {limit // (1024 * 1024)} MB")
+        return target
+
+    media_url = _file_url(token, file_path)
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(media_url, timeout=120) as response:
-                data = response.read(limit + 1)
+            with requests.get(media_url, stream=True, timeout=(30, 300)) as response:
+                response.raise_for_status()
+                with target.open("wb") as output:
+                    shutil.copyfileobj(response.raw, output, length=1024 * 1024)
             break
         except Exception as exc:
             last_error = exc
@@ -92,9 +121,9 @@ def download_telegram_file(
     else:
         assert last_error is not None
         raise last_error
-    if len(data) > limit:
+    if target.stat().st_size > limit:
+        target.unlink(missing_ok=True)
         raise ValueError(f"Telegram media exceeds {limit // (1024 * 1024)} MB")
-    target.write_bytes(data)
     return target
 
 
@@ -104,7 +133,7 @@ def send_chat_action(token: str, task: dict[str, Any], action: str = "record_voi
     if task.get("thread_id"):
         params["message_thread_id"] = task["thread_id"]
     request = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/sendChatAction",
+        _method_url(token, "sendChatAction"),
         data=urllib.parse.urlencode(params).encode(),
     )
     try:
@@ -133,7 +162,7 @@ def send_rich_html(
     if task.get("thread_id"):
         params["message_thread_id"] = task["thread_id"]
     request = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/sendMessage",
+        _method_url(token, "sendMessage"),
         data=urllib.parse.urlencode(params).encode(),
     )
     with urllib.request.urlopen(request, timeout=30) as response:
@@ -170,16 +199,21 @@ def _send_multipart(
     fields = _build_reply_fields(task, reply_to_message_id)
     if extra_fields:
         fields.update(extra_fields)
-    body, boundary = multipart_form_data(fields, file_field, path)
-    request = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/{method}",
-        data=body,
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-    )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        mid = int(json.load(response)["result"]["message_id"])
-        record_bot_message(int(task["chat_id"]), mid, int(task.get("id") or 0))
-        return mid
+    content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    with path.open("rb") as source:
+        response = requests.post(
+            _method_url(token, method),
+            data=fields,
+            files={file_field: (path.name, source, content_type)},
+            timeout=(30, timeout),
+        )
+    response.raise_for_status()
+    payload = response.json()
+    if not payload.get("ok"):
+        raise RuntimeError(str(payload))
+    mid = int(payload["result"]["message_id"])
+    record_bot_message(int(task["chat_id"]), mid, int(task.get("id") or 0))
+    return mid
 
 
 def send_voice(
@@ -285,7 +319,7 @@ def copy_current_message_to_group(token: str, task: dict[str, Any]) -> int:
     if source == target:
         raise ValueError("Current message is already in the configured group")
     request = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/copyMessage",
+        _method_url(token, "copyMessage"),
         data=urllib.parse.urlencode(
             {
                 "chat_id": target,
@@ -306,7 +340,7 @@ _BOT_USERNAME_CACHE: dict[str, str] = {}
 def get_bot_username(token: str) -> str:
     if token in _BOT_USERNAME_CACHE:
         return _BOT_USERNAME_CACHE[token]
-    with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/getMe", timeout=20) as resp:
+    with urllib.request.urlopen(_method_url(token, "getMe"), timeout=20) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
     if not payload.get("ok"):
         raise RuntimeError(f"Telegram getMe failed: {payload}")
@@ -366,7 +400,7 @@ def create_sticker_set(
 
     body.extend(f"--{boundary}--\r\n".encode())
     req = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/createNewStickerSet",
+        _method_url(token, "createNewStickerSet"),
         data=bytes(body),
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         method="POST",

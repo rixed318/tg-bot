@@ -37,8 +37,14 @@ For near-100% likeness on Ruslan (or any character with >=2–5 minutes of clean
   owner has Telegram Premium; no Telethon user session is required for this.
 - Long Rich HTML is split into balanced <=3900-visible-character chunks rather
   than truncated at 4096; formatting tags are closed/reopened per chunk.
-- Next large-file step: deploy the official local Bot API Server (up to 2 GB)
-  while preserving bot identity. A personal Premium transport is not used.
+- The official local Bot API Server 10.1 is active on the VPS; the gateway uses
+  loopback and the local worker reaches it through a persistent SSH tunnel.
+  The configured safety cap is 1 GB because the current VPS has limited free
+  disk, while Telegram's local-server protocol supports up to 2 GB.
+- Incoming/outgoing large files are streamed instead of loaded fully into RAM.
+- On worker startup, interrupted `processing` tasks are immediately returned to
+  the queue instead of hanging for 30 minutes. A personal Premium transport is
+  not used.
 
 ### Full Account Mode (Sending All Replies as User Account)
 To switch the bot completely to the user's Telegram Premium account:
