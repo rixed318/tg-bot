@@ -798,7 +798,10 @@ def _send_rich_reply(
 ) -> tuple[int, str]:
     """Send a Rich HTML message via Telegram Premium userbot (if enabled) or Bot API."""
     bot_settings = task.get("bot_settings") or {}
-    use_userbot = bot_settings.get("use_userbot") in ("1", "true", "True")
+    use_userbot = (
+        bot_settings.get("userbot_verified") == "1"
+        and bot_settings.get("use_userbot") in ("1", "true", "True")
+    )
     userbot_py = Path("/home/rus/.local/share/rixed-joke-userbot/venv/bin/python")
     if use_userbot and userbot_py.is_file():
         html_path = work_dir / f"rich_{task['id']}.html"

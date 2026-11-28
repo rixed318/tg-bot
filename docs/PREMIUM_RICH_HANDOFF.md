@@ -26,6 +26,8 @@ For near-100% likeness on Ruslan (or any character with >=2–5 minutes of clean
 - Therefore the `/commands` label must not promise “мой аккаунт” until a real
   user session is authorized and verified. Bot commands/widgets and personal
   account delivery must remain separate transports.
+- Implemented guard: `use_userbot` is ignored unless `userbot_verified=1`; the
+  menu shows “личный аккаунт не подключён” and refuses activation before that.
 - Rich HTML currently needs safe splitting instead of raw `[:4096]` truncation.
 
 ### Full Account Mode (Sending All Replies as User Account)
