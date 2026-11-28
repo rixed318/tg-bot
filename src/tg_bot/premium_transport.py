@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 STATE_DIR = Path.home() / ".local" / "share" / "rixed-joke-userbot"
@@ -12,11 +13,39 @@ ENV_FILE = STATE_DIR / "env"
 
 def settings() -> dict[str, str]:
     values: dict[str, str] = {}
-    for line in ENV_FILE.read_text().splitlines():
-        if "=" in line:
-            key, value = line.split("=", 1)
-            values[key] = value
+    if ENV_FILE.is_file():
+        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, value = stripped.split("=", 1)
+            values[key.strip()] = value.strip()
     return values
+
+
+def configured_owner_id() -> int:
+    raw = os.environ.get("TG_BOT_OWNER_ID", "").strip()
+    if not raw:
+        bot_env = Path(
+            os.environ.get("TG_BOT_ENV_FILE", str(Path.home() / ".config" / "rixed-joke-bot" / "env"))
+        )
+        if bot_env.is_file():
+            for line in bot_env.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip()
+                if stripped.startswith("TG_BOT_OWNER_ID="):
+                    raw = stripped.split("=", 1)[1].strip()
+                    break
+    return int(raw) if raw.isdigit() else 0
+
+
+def harden_session_permissions(session_prefix: str) -> None:
+    """Keep the MTProto session directory and SQLite files owner-only."""
+    base = Path(session_prefix)
+    if base.parent.exists():
+        os.chmod(base.parent, 0o700)
+    for candidate in (base, Path(f"{session_prefix}.session"), Path(f"{session_prefix}.session-journal")):
+        if candidate.is_file():
+            os.chmod(candidate, 0o600)
 
 
 def session_path(values: dict[str, str], *, require_user: bool) -> str:
@@ -65,6 +94,7 @@ def main() -> None:
     session = session_path(values, require_user=args.require_user)
     if args.require_user and not session_ready(session):
         raise SystemExit("owner session is not authorized")
+    harden_session_permissions(session)
     from telethon.sync import TelegramClient
 
     with TelegramClient(
@@ -72,11 +102,16 @@ def main() -> None:
         int(values["TELEGRAM_API_ID"]),
         values["TELEGRAM_API_HASH"],
     ) as client:
+        harden_session_permissions(session)
         me = client.get_me()
         if args.require_bot and not me.bot:
             raise SystemExit("delivery session is not the bot")
-        if args.require_user and me.bot:
-            raise SystemExit("owner session is a bot account")
+        if args.require_user:
+            if me.bot:
+                raise SystemExit("owner session is a bot account")
+            expected_owner = configured_owner_id()
+            if expected_owner > 0 and int(me.id) != expected_owner:
+                raise SystemExit("owner session user_id does not match TG_BOT_OWNER_ID")
         if args.probe:
             print(f"bot={int(bool(me.bot))} premium={int(bool(me.premium))}")
             return
