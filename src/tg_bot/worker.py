@@ -274,8 +274,7 @@ def _handle_media_pack_command(
         )
 
     send_chat_action(token, task, "upload_document")
-    created: list[Path] = []
-    is_emoji = payload.get("pack_kind") == "emoji"
+    sources: list[tuple[dict[str, Any], Path]] = []
     for item in items:
         ordinal = int(item["ordinal"])
         source = download_telegram_file(
@@ -284,49 +283,66 @@ def _handle_media_pack_command(
             work_dir,
             f"pack-{batch_id}-{ordinal:03d}",
         )
-        is_video = item.get("media_kind") == "video"
-        output = work_dir / "outbox" / (
-            f"emoji_{ordinal:03d}.webm"
-            if is_video and is_emoji
-            else f"sticker_{ordinal:03d}.webm"
-            if is_video
-            else f"emoji_{ordinal:03d}.webp"
-            if is_emoji
-            else f"sticker_{ordinal:03d}.webp"
-        )
-        if is_video:
-            make_video_sticker_or_emoji_webm(
-                source,
-                output,
-                is_emoji=is_emoji,
-                time_range=item.get("selected_range"),
-            )
-        else:
-            make_clean_sticker_webp(
-                source,
-                output,
-                max_dim=100 if is_emoji else 512,
-                margin=6 if is_emoji else 20,
-            )
-        created.append(output)
+        sources.append((item, source))
 
-    pack_url = create_sticker_set(
-        token,
-        user_id=int(task["sender_id"]),
-        title=str(payload.get("title") or "Мой стикерпак"),
-        sticker_paths=created,
-        is_emoji=is_emoji,
-    )
-    label = "эмодзипак" if is_emoji else "стикерпак"
+    requested_kind = str(payload.get("pack_kind") or "sticker")
+    target_kinds = ("sticker", "emoji") if requested_kind == "both" else (requested_kind,)
+    pack_results: list[tuple[str, str, int]] = []
+    base_title = str(payload.get("title") or "Мой медиапак")
+    for target_kind in target_kinds:
+        is_emoji = target_kind == "emoji"
+        created: list[Path] = []
+        for item, source in sources:
+            ordinal = int(item["ordinal"])
+            is_video = item.get("media_kind") == "video"
+            output = work_dir / "outbox" / (
+                f"{target_kind}_{ordinal:03d}.webm"
+                if is_video
+                else f"{target_kind}_{ordinal:03d}.webp"
+            )
+            if is_video:
+                make_video_sticker_or_emoji_webm(
+                    source,
+                    output,
+                    is_emoji=is_emoji,
+                    time_range=item.get("selected_range"),
+                )
+            else:
+                make_clean_sticker_webp(
+                    source,
+                    output,
+                    max_dim=100 if is_emoji else 512,
+                    margin=6 if is_emoji else 20,
+                )
+            created.append(output)
+
+        title = (
+            f"{base_title} — {'эмодзи' if is_emoji else 'стикеры'}"
+            if requested_kind == "both"
+            else base_title
+        )
+        pack_url = create_sticker_set(
+            token,
+            user_id=int(task["sender_id"]),
+            title=title[:64],
+            sticker_paths=created,
+            is_emoji=is_emoji,
+        )
+        pack_results.append((target_kind, pack_url, len(created)))
+
+    links = []
+    for target_kind, pack_url, count in pack_results:
+        label = "эмодзипак" if target_kind == "emoji" else "стикерпак"
+        links.append(f'• <a href="{pack_url}">Готовый {label}</a> — {count} шт.')
     sent_id = send_rich_html(
         token,
         task,
-        f'📦 <a href="{pack_url}">Готовый {label}</a> — {len(created)} шт.',
+        "📦 <b>Готово!</b>\n" + "\n".join(links),
         reply_to_message_id=int(task.get("message_id") or 0),
     )
     record_bot_message(int(task["chat_id"]), sent_id, int(task["id"]))
     remote_queue("set-media-pack-status", "--id", str(batch_id), "--status", "completed")
-    response = f"[media-pack id={batch_id} items={len(created)} url={pack_url}]"
+    response = f"[media-pack id={batch_id} kind={requested_kind} items={len(items)} packs={len(pack_results)}]"
     remote_queue(
         "complete",
         "--ids",

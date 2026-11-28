@@ -5,6 +5,7 @@ from tg_bot.media_pack_flow import (
     format_range_request,
     is_pack_request,
     long_video_items,
+    pack_kind_from_text,
 )
 from tg_bot.queue_db import (
     add_media_pack_item,
@@ -27,6 +28,8 @@ def _items() -> list[dict]:
 def test_pack_prompt_lists_only_long_videos_with_original_ordinals() -> None:
     assert is_pack_request("создай стикерпак")
     assert is_pack_request("Сделай эмодзи пак")
+    assert is_pack_request("сделай эмоджи пак")
+    assert pack_kind_from_text("сделай стикерпак и эмоджи пак") == "both"
     items = _items()
     assert [item["ordinal"] for item in long_video_items(items)] == [3, 5]
     prompt = format_range_request(items)

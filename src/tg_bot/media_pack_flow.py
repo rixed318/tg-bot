@@ -12,7 +12,7 @@ except ImportError:  # standalone VPS deployment
 
 
 PACK_REQUEST_RE = re.compile(
-    r"\b(?:стикер\s*пак|стикерпак|эмодзи\s*пак|эмодзипак|emoji\s*pack)\b",
+    r"\b(?:стикер\s*пак|стикерпак|эмод[зж]и\s*пак|эмод[зж]ипак|emoji\s*pack)\b",
     re.IGNORECASE,
 )
 AUTO_RANGE_RE = re.compile(
@@ -27,12 +27,24 @@ def is_pack_request(text: str) -> bool:
 
 def pack_kind_from_text(text: str) -> str:
     lowered = (text or "").lower()
-    return "emoji" if "эмодзи" in lowered or "emoji" in lowered else "sticker"
+    wants_sticker = "стикер" in lowered
+    wants_emoji = "эмодзи" in lowered or "эмоджи" in lowered or "emoji" in lowered
+    if wants_sticker and wants_emoji:
+        return "both"
+    return "emoji" if wants_emoji else "sticker"
 
 
 def pack_title_from_text(text: str, kind: str) -> str:
     cleaned = PACK_REQUEST_RE.sub("", text or "").strip(" :—-\n")
-    return cleaned[:64] or ("Мои видеоэмодзи" if kind == "emoji" else "Мой стикерпак")
+    cleaned = re.sub(
+        r"\b(?:создай|сделай|собери|пожалуйста|из|этих|файлов|и)\b",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" :—-")
+    default = "Мои стикеры и эмодзи" if kind == "both" else "Мои видеоэмодзи" if kind == "emoji" else "Мой стикерпак"
+    return cleaned[:64] or default
 
 
 def long_video_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
