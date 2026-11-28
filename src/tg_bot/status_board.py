@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import html as html_lib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -139,8 +140,9 @@ class StatusBoardManager:
             cmd.append("--cleanup-stale-boards")
             if keep_id > 0:
                 cmd.extend(["--keep-id", str(keep_id)])
+        env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
         try:
-            subprocess.run(cmd, capture_output=True, timeout=20)
+            subprocess.run(cmd, capture_output=True, timeout=20, env=env)
         except Exception:
             pass
 
@@ -151,7 +153,13 @@ class StatusBoardManager:
         keep_id: int = 0,
         cleanup_stale_boards: bool = False,
     ) -> None:
-        time.sleep(0.8)
+        time.sleep(0.7)
+        cls._run_pin_cleanup(
+            chat_id,
+            keep_id=keep_id,
+            cleanup_stale_boards=cleanup_stale_boards,
+        )
+        time.sleep(2.2)
         cls._run_pin_cleanup(
             chat_id,
             keep_id=keep_id,

@@ -33,22 +33,27 @@ BOT_NAME_PATTERN = re.compile(
 _GENERIC_LABEL_WORDS = {"базовый", "бывшая", "bot", "default"}
 
 
-def _active_persona_pattern(persona_key: str | None) -> re.Pattern[str] | None:
-    key = (persona_key or "").strip().lower()
-    if not key or key == "default":
-        return None
+def _collect_persona_terms(persona_keys: list[str]) -> list[str]:
     terms: list[str] = []
     try:
         from tg_bot.config import VOICE_PROFILES_FILE
         from tg_bot.personas import PERSONAS
 
-        meta = PERSONAS.get(key) or {}
-        raw_sources: list[str] = [str(meta.get("label") or "")]
+        profiles = {}
         if VOICE_PROFILES_FILE.is_file():
             profiles = json.loads(VOICE_PROFILES_FILE.read_text(encoding="utf-8")).get("profiles") or {}
-            prof = profiles.get(key) or {}
-            raw_sources.append(str(prof.get("label") or ""))
-            raw_sources.extend(str(a) for a in (prof.get("aliases") or []))
+
+        raw_sources: list[str] = []
+        for key in persona_keys:
+            base = key.split("_", 1)[0]
+            for candidate in (key, base):
+                meta = PERSONAS.get(candidate) or {}
+                if meta.get("label"):
+                    raw_sources.append(str(meta["label"]))
+                prof = profiles.get(candidate) or {}
+                if prof.get("label"):
+                    raw_sources.append(str(prof["label"]))
+                raw_sources.extend(str(a) for a in (prof.get("aliases") or []))
     except Exception:
         raw_sources = []
 
@@ -62,10 +67,34 @@ def _active_persona_pattern(persona_key: str | None) -> re.Pattern[str] | None:
                 terms.append(re.escape(word[:-1]) + r"[а-яё]{0,2}")
             else:
                 terms.append(re.escape(word))
+    return terms
+
+
+def _active_persona_pattern(persona_key: str | None) -> re.Pattern[str] | None:
+    key = (persona_key or "").strip().lower()
+    if not key or key == "default":
+        return None
+    terms = _collect_persona_terms([key])
     if not terms:
         return None
     return re.compile(
         rf"(?<![а-яёa-z0-9_])(?:{'|'.join(terms)})(?![а-яёa-z0-9_])",
+        re.IGNORECASE,
+    )
+
+
+def _any_persona_vocative_pattern() -> re.Pattern[str] | None:
+    try:
+        from tg_bot.personas import PERSONAS
+
+        keys = [k for k in PERSONAS if k != "default"]
+    except Exception:
+        keys = []
+    terms = _collect_persona_terms(keys)
+    if not terms:
+        return None
+    return re.compile(
+        rf"^\s*(?:{'|'.join(terms)})\s*,",
         re.IGNORECASE,
     )
 
@@ -106,9 +135,14 @@ def is_explicit_call(task: dict[str, Any], bot_username: str | None = None) -> b
     if BOT_NAME_PATTERN.search(combined):
         return True
 
-    persona_pat = _active_persona_pattern(str(task.get("persona") or ""))
+    persona_key = str(task.get("persona") or "").strip().lower()
+    persona_pat = _active_persona_pattern(persona_key)
     if persona_pat is not None and persona_pat.search(combined):
         return True
+    if not persona_key or persona_key == "default":
+        vocative_pat = _any_persona_vocative_pattern()
+        if vocative_pat is not None and any(vocative_pat.match(t) for t in texts):
+            return True
 
     return False
 

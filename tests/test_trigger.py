@@ -223,3 +223,6 @@ def test_is_explicit_call_matches_active_persona_dynamically() -> None:
     assert is_explicit_call({"chat_id": -100, "persona": "karina", "text": "Карина, подскажи"})
     assert is_explicit_call({"chat_id": -100, "persona": "anya", "text": "Анечка, привет"})
     assert not is_explicit_call({"chat_id": -100, "persona": "anya", "text": "Карина, привет"})
+    assert is_explicit_call({"chat_id": -100, "persona": "default", "text": "Ксюша, скачай 101 фото"})
+    assert is_explicit_call({"chat_id": -100, "persona": "ksyusha_beach", "text": "Ксюша сделай стикер"})
+    assert not is_explicit_call({"chat_id": -100, "persona": "default", "text": "Ксюша вчера приходила"})

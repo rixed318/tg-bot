@@ -118,7 +118,7 @@ from tg_bot.voice_tts import (
 )
 
 LOGGER = logging.getLogger("tg_bot.worker")
-_BG_EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix="tg-bg")
+_BG_EXECUTOR = ThreadPoolExecutor(max_workers=6, thread_name_prefix="tg-bg")
 IMAGE_REQUEST = re.compile(
     r"\b(изображени\w*|картин\w*|нарис\w*|мем\w*|иллюстрац\w*|фот\w*|стикер\w*|выреж\w*|монтаж\w*|рилс\w*|шортс\w*|эдит\w*)\b",
     re.IGNORECASE,
